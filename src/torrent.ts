@@ -448,12 +448,21 @@ class TorrentParser {
   }
 }
 
-export function parseTorrent(bytes: Uint8Array): {
-  name: string
-  files: { path: string; size: number }[]
-} {
+function checkedParser(bytes: Uint8Array): TorrentParser {
   if (!(bytes instanceof Uint8Array)) throw new Error('输入不是字节数组')
   if (bytes.length === 0) throw new Error('数据为空')
   if (bytes.length > MAX_INPUT_BYTES) throw new Error('文件超过 8 MiB 限制')
-  return new TorrentParser(bytes).parse()
+  return new TorrentParser(bytes)
+}
+
+export function parseTorrent(bytes: Uint8Array): ParsedInfo {
+  return checkedParser(bytes).parse()
+}
+
+// BEP 9 supplies the verified info dictionary without a top-level torrent wrapper.
+export function parseMetadata(bytes: Uint8Array): ParsedInfo {
+  const parser = checkedParser(bytes)
+  const info = parser.parseInfo(1)
+  if (parser.pos !== bytes.length) throw new Error('元数据末尾存在多余数据')
+  return info
 }

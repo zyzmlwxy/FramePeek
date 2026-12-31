@@ -38,14 +38,16 @@ export function plan(duration: number, percent: number, radius: number) {
   return { target, start: Math.max(0, target - radius), end: Math.min(duration, target + radius) }
 }
 
-// Parse public identifiers only. Never contact trackers or store a submitted link.
+// Purely local summary for display. Mirror the native resolver's v1 preference.
 export function inspectMagnet(raw: string) {
   const value = raw.trim()
-  if (!/^magnet:\?/i.test(value) || value.length > 16384) throw new Error('请输入有效的 magnet:? 链接')
-  const query = new URLSearchParams(value.slice(8))
-  const xt = query
-    .getAll('xt')
-    .find((id) => /^urn:(btih:([0-9a-f]{40}|[a-z2-7]{32})|btmh:1220[0-9a-f]{64})$/i.test(id))
+  if (!/^magnet:\?/i.test(value) || new TextEncoder().encode(value).length > 16384)
+    throw new Error('请输入有效的 magnet:? 链接，长度不超过 16 KiB')
+  const query = new URL(value).searchParams
+  const ids = query.getAll('xt')
+  const xt =
+    ids.find((id) => /^urn:btih:([0-9a-f]{40}|[a-z2-7]{32})$/i.test(id)) ??
+    ids.find((id) => /^urn:btmh:1220[0-9a-f]{64}$/i.test(id))
   if (!xt) throw new Error('未找到有效的 BT 资源标识，请检查链接是否完整')
   return { name: query.get('dn')?.trim().slice(0, 180) || '未命名磁力链接', hash: xt.split(':')[2] }
 }

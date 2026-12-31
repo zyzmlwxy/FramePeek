@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { parseTorrent } from '../src/torrent.ts'
+import { parseMetadata, parseTorrent } from '../src/torrent.ts'
 
 const encoder = new TextEncoder()
 
@@ -39,6 +39,25 @@ function bencode(value) {
 function pieces(size, fillByte = 0xff) {
   return new Uint8Array(size).fill(fillByte)
 }
+
+test('磁力元数据与本地种子使用相同的目录和路径检查', () => {
+  const info = {
+    name: '山林',
+    files: [
+      { path: ['影像', '湖.mp4'], length: 42 },
+      { path: ['..', '越界.jpg'], length: 87 },
+      { path: ['照片', '清晨.png'], length: 123 },
+    ],
+    pieces: pieces(32768),
+  }
+  const bytes = bencode(info)
+  const result = parseMetadata(bytes)
+  assert.deepEqual(result, parseTorrent(bencode({ info })))
+  assert.deepEqual(result.files.map((f) => f.path), ['影像/湖.mp4', '照片/清晨.png'])
+  assert.throws(() => parseMetadata(concat(bytes, '4:info', bytes)))
+  assert.throws(() => parseMetadata(bytes.slice(0, -1)))
+  assert.throws(() => parseMetadata(new Uint8Array(8 * 1024 ** 2 + 1)))
+})
 
 test('单文件 v1：name.utf-8 优先，raw name 为非法 GBK 字节', () => {
   const rawName = new Uint8Array([0xc4, 0xe3, 0xba, 0xc3]) // GBK 字节，不是合法 UTF-8

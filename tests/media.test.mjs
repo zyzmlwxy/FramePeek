@@ -19,6 +19,16 @@ test('inspect only the magnet display name and hash, never return trackers', () 
   assert.throws(() => inspectMagnet('https://example.org/'))
 })
 
+test('prefer v1 identifiers in hybrid links and keep v2-only links identifiable', () => {
+  const hash = 'ab'.repeat(20)
+  const v2 = '1220' + 'c'.repeat(64)
+  const link = 'magnet:?xt=urn:btmh:' + v2
+  assert.equal(inspectMagnet(link).hash, v2)
+  assert.equal(inspectMagnet(link + '&xt=urn%3Abtih%3A' + hash).hash, hash)
+  assert.equal(inspectMagnet('MAGNET:?xt=urn:btih:' + 'A'.repeat(32)).hash, 'A'.repeat(32))
+  assert.throws(() => inspectMagnet(link + '&dn=' + '山'.repeat(6000)))
+})
+
 test('collapse folders and filter sample by name or type', () => {
   assert.equal(rows(sample.files, '', new Set(['视频/']), 'all').filter((r) => r.entry).length, 4)
   assert.equal(rows(sample.files, '蓝调', new Set(), 'photo')[1].name, '蓝调时刻.jpg')

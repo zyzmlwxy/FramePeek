@@ -1,6 +1,6 @@
 [package]
 name = "framepeek"
-version = "0.1.0"
+version = "0.2.0"
 description = "FramePeek desktop and mobile host"
 authors = ["FramePeek contributors"]
 edition = "2021"
@@ -13,8 +13,21 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[features]
+# Integration harness only. Disables public discovery and all non-loopback sockets.
+local-fixtures = []
+
 [dependencies]
+anyhow = "1"
+data-encoding = "2"
+futures-util = "0.3"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+sha1 = "0.10"
 tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["net", "io-util", "macros", "rt", "sync", "time"] }
+url = "2"
 
 [profile.release]
 strip = true

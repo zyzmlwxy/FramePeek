@@ -1,0 +1,368 @@
+//! One read-only IPv4 lookup (BEP 5 / BEP 43). No routing table survives the call.
+
+use crate::{
+    bencode::parse,
+    net::{allowed, dns_destination},
+};
+use anyhow::Result;
+use futures_util::{stream::FuturesUnordered, StreamExt};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    time::Duration,
+};
+use tokio::{
+    net::{lookup_host, UdpSocket},
+    sync::mpsc::Sender,
+    time::{sleep_until, timeout, Instant},
+};
+
+type Id = [u8; 20];
+type Tx = [u8; 2];
+type Addr = SocketAddrV4;
+
+const ROUTERS: [&str; 4] = [
+    "dht.transmissionbt.com:6881",
+    "dht.libtorrent.org:25401",
+    "router.bittorrent.com:6881",
+    "router.bt.ouinet.work:6881",
+];
+const PARALLEL: usize = 6;
+const MAX_QUERIES: usize = 72;
+const MAX_PEERS: usize = 128;
+const MAX_PACKET: usize = 2048;
+const RPC_TIMEOUT: Duration = Duration::from_millis(2300);
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(18);
+
+/// Dropping this future closes its only UDP socket. Neither DNS completion
+/// nor a late datagram can schedule more queries after cancellation.
+pub(crate) async fn dht(hash: Id, peers: Sender<Addr>) -> Result<()> {
+    if cfg!(any(test, feature = "local-fixtures")) {
+        return Ok(());
+    }
+    tokio::select! {
+        biased;
+        _ = peers.closed() => Ok(()),
+        result = timeout(LOOKUP_TIMEOUT, async {
+            // A cold start may yield a stale or empty routing table. Retry
+            // bootstrap once only if no get_peers endpoint replied.
+            if lookup(hash, &peers, &ROUTERS).await.is_err() {
+                return lookup(hash, &peers, &ROUTERS).await;
+            }
+            Ok(())
+        }) => result.unwrap_or(Ok(())),
+    }
+}
+
+#[derive(Default)]
+struct Frontier {
+    // None is a bootstrap router and sorts before all XOR distances.
+    todo: BTreeSet<(Option<Id>, Addr)>,
+    seen: HashSet<Ipv4Addr>,
+}
+
+impl Frontier {
+    fn add(&mut self, addr: Addr, distance: Option<Id>) {
+        // A referral cannot direct multiple probes to different ports of one IP.
+        let permitted = if distance.is_none() {
+            dns_destination(addr)
+        } else {
+            allowed(addr)
+        };
+        if permitted && self.seen.insert(*addr.ip()) {
+            self.todo.insert((distance, addr));
+        }
+    }
+}
+
+fn distance(mut id: Id, hash: Id) -> Id {
+    for (byte, target) in id.iter_mut().zip(hash) {
+        *byte ^= target;
+    }
+    id
+}
+
+struct Request {
+    tx: Tx,
+    expires: Instant,
+    bootstrap: bool,
+}
+
+async fn lookup(hash: Id, peers: &Sender<Addr>, seeds: &[&str]) -> Result<()> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
+    let mut routers = seeds
+        .iter()
+        .map(|&host| timeout(Duration::from_secs(4), lookup_host(host)))
+        .collect::<FuturesUnordered<_>>();
+    let local: Id = rand::random();
+    let mut queue = Frontier::default();
+    let mut pending = HashMap::<Addr, Request>::new();
+    let mut found = HashSet::new();
+    let mut sent = 0;
+    let mut received = 0;
+    let mut answered = false;
+    // One extra byte distinguishes a truncated datagram from an exact fit.
+    let mut buffer = [0u8; MAX_PACKET + 1];
+    loop {
+        let now = Instant::now();
+        pending.retain(|_, request| request.expires > now);
+        while sent < MAX_QUERIES && pending.len() < PARALLEL {
+            let Some((key, addr)) = queue.todo.pop_first() else {
+                break;
+            };
+            let tx = rand::random();
+            let packet = query(local, key.map(|_| hash), tx);
+            sent += 1;
+            if socket.send_to(&packet, addr).await.is_ok() {
+                pending.insert(
+                    addr,
+                    Request {
+                        tx,
+                        expires: Instant::now() + RPC_TIMEOUT,
+                        bootstrap: key.is_none(),
+                    },
+                );
+            }
+        }
+        if pending.is_empty() && (routers.is_empty() || sent == MAX_QUERIES) {
+            anyhow::ensure!(answered, "DHT lookup received no valid get_peers replies");
+            return Ok(());
+        }
+        let wake = pending.values().map(|req| req.expires).min();
+        tokio::select! {
+            result = routers.next(), if !routers.is_empty() => {
+                if let Some(Ok(Ok(addrs))) = result {
+                    for addr in addrs.filter_map(|a| match a {
+                        SocketAddr::V4(a) if dns_destination(a) => Some(a),
+                        _ => None,
+                    }).take(2) {
+                        queue.add(addr, None);
+                    }
+                }
+            }
+            _ = sleep_until(wake.unwrap_or(now)), if wake.is_some() => {}
+            incoming = socket.recv_from(&mut buffer), if !pending.is_empty() => {
+                // Bound work even on a noisy socket, including Windows UDP errors.
+                received += 1;
+                if received > MAX_QUERIES * 4 {
+                    return Ok(());
+                }
+                let Ok((len, SocketAddr::V4(from))) = incoming else { continue };
+                let Some(request) = pending.get(&from) else { continue };
+                let Some(reply) = decode(&buffer[..len], request.tx) else { continue };
+                let bootstrap = request.bootstrap;
+                pending.remove(&from);
+                for (id, addr) in reply.nodes {
+                    queue.add(addr, Some(distance(id, hash)));
+                }
+                if bootstrap {
+                    continue;
+                }
+                answered = true;
+                for addr in reply.peers {
+                    if !allowed(addr) || !found.insert(addr) {
+                        continue;
+                    }
+                    if peers.send(addr).await.is_err() || found.len() >= MAX_PEERS {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Bootstrap with a random target so routers don't receive the requested
+// info hash. Only send queries, always with the top-level read-only flag.
+fn query(local: Id, hash: Option<Id>, tx: Tx) -> Vec<u8> {
+    let mut out = Vec::with_capacity(120);
+    out.extend_from_slice(b"d1:ad2:id20:");
+    out.extend_from_slice(&local);
+    if let Some(hash) = hash {
+        out.extend_from_slice(b"9:info_hash20:");
+        out.extend_from_slice(&hash);
+        out.extend_from_slice(b"e1:q9:get_peers");
+    } else {
+        out.extend_from_slice(b"6:target20:");
+        out.extend_from_slice(&rand::random::<Id>());
+        out.extend_from_slice(b"e1:q9:find_node");
+    }
+    out.extend_from_slice(b"2:roi1e1:t2:");
+    out.extend_from_slice(&tx);
+    out.extend_from_slice(b"1:y1:qe");
+    out
+}
+
+#[derive(Default)]
+struct Reply {
+    nodes: Vec<(Id, Addr)>,
+    peers: Vec<Addr>,
+}
+
+fn compact(bytes: &[u8]) -> Option<Addr> {
+    let &[a, b, c, d, hi, lo] = bytes else {
+        return None;
+    };
+    Some(Addr::new(
+        Ipv4Addr::new(a, b, c, d),
+        u16::from_be_bytes([hi, lo]),
+    ))
+}
+
+fn decode(packet: &[u8], tx: Tx) -> Option<Reply> {
+    if packet.len() > MAX_PACKET {
+        return None;
+    }
+    let msg = parse(packet).ok()?;
+    if msg.get(b"y")?.bytes()? != b"r" || msg.get(b"t")?.bytes()? != tx || msg.get(b"q").is_some() {
+        return None;
+    }
+    let body = msg.get(b"r")?;
+    if body.get(b"id")?.bytes()?.len() != 20 {
+        return None;
+    }
+    let mut reply = Reply::default();
+    if let Some(nodes) = body.get(b"nodes") {
+        let bytes = nodes.bytes()?;
+        if bytes.len() % 26 != 0 {
+            return None;
+        }
+        for node in bytes.chunks_exact(26).take(16) {
+            reply
+                .nodes
+                .push((node[..20].try_into().ok()?, compact(&node[20..])?));
+        }
+    }
+    if let Some(values) = body.get(b"values") {
+        for value in values.list()?.iter().take(MAX_PEERS) {
+            // Mixed IPv4/IPv6 lists are legal. Only emit compact IPv4 entries.
+            if let Some(addr) = compact(value.bytes()?) {
+                reply.peers.push(addr);
+            }
+        }
+    }
+    Some(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn response(tx: Tx, payload: &[u8]) -> Vec<u8> {
+        [
+            b"d1:rd2:id20:abcdefghijklmnopqrst",
+            payload,
+            b"e1:t2:",
+            &tx,
+            b"1:y1:re",
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn only_read_only_queries_and_no_hash_at_bootstrap() {
+        for target in [None, Some([255; 20])] {
+            let bytes = query([0; 20], target, *b"ab");
+            let msg = parse(&bytes).unwrap();
+            assert_eq!(msg.get(b"ro").unwrap().int(), Some(1));
+            assert_eq!(msg.get(b"y").unwrap().bytes().unwrap(), b"q");
+            assert_eq!(msg.get(b"t").unwrap().bytes().unwrap(), b"ab");
+            let method = msg.get(b"q").unwrap().bytes().unwrap();
+            let args = msg.get(b"a").unwrap();
+            if let Some(hash) = target {
+                assert_eq!(method, b"get_peers");
+                assert_eq!(args.get(b"info_hash").unwrap().bytes().unwrap(), hash);
+            } else {
+                assert_eq!(method, b"find_node");
+                assert_eq!(args.get(b"target").unwrap().bytes().unwrap().len(), 20);
+                assert!(args.get(b"info_hash").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn validates_framing_and_transaction_before_accepting_addresses() {
+        let tx = *b"ab";
+        let packet = response(tx, b"6:valuesl18:abcdefghijklmnopqr6:\x7f\0\0\x01\x1a\xe1e");
+        let result = decode(&packet, tx).unwrap();
+        assert_eq!(result.peers, [Addr::new(Ipv4Addr::LOCALHOST, 6881)]);
+        assert!(decode(&packet, *b"ba").is_none());
+        for cut in 0..packet.len() {
+            assert!(decode(&packet[..cut], tx).is_none());
+        }
+        assert!(decode(&response(tx, b"5:nodes3:bad"), tx).is_none());
+        assert!(decode(&[b'l'; MAX_PACKET + 1], tx).is_none());
+        assert!(decode(&query([0; 20], None, tx), tx).is_none());
+    }
+
+    #[test]
+    fn nearest_first_with_one_probe_per_allowed_ip() {
+        let mut queue = Frontier::default();
+        let hash = [255; 20];
+        let near = Addr::new(Ipv4Addr::LOCALHOST, 6881);
+        queue.add(
+            "127.0.0.2:6881".parse().unwrap(),
+            Some(distance([1; 20], hash)),
+        );
+        queue.add(near, Some(distance([254; 20], hash)));
+        queue.add("127.0.0.1:8888".parse().unwrap(), None);
+        queue.add("192.168.1.1:6881".parse().unwrap(), None);
+        assert_eq!(queue.todo.len(), 2);
+        assert_eq!(queue.todo.pop_first().unwrap().1, near);
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_outstanding_lookup_releases_its_port() {
+        let router = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let seed = router.local_addr().unwrap().to_string();
+        let seeds = [seed.as_str()];
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut lookup = Box::pin(lookup([0; 20], &tx, &seeds));
+        let mut buf = [0; 128];
+        let client = tokio::select! {
+            addr = timeout(RPC_TIMEOUT, router.recv_from(&mut buf)) => addr.unwrap().unwrap().1,
+            _ = &mut lookup => panic!("the query must wait for a reply"),
+        };
+        drop(lookup);
+        UdpSocket::bind(client).await.unwrap();
+    }
+
+    // These platforms route the entire loopback block without adding aliases.
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn loopback_bootstrap_and_get_peers() {
+        async fn request(socket: &UdpSocket, method: &[u8]) -> (SocketAddr, Tx) {
+            let mut buf = [0; 128];
+            let (n, client) = socket.recv_from(&mut buf).await.unwrap();
+            let msg = parse(&buf[..n]).unwrap();
+            assert_eq!(msg.get(b"q").unwrap().bytes().unwrap(), method);
+            (
+                client,
+                msg.get(b"t").unwrap().bytes().unwrap().try_into().unwrap(),
+            )
+        }
+        let router = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let node = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+        let seed = router.local_addr().unwrap().to_string();
+        let seeds = [seed.as_str()];
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let responder = async {
+            let (addr, tid) = request(&router, b"find_node").await;
+            let mut nodes = b"5:nodes26:01234567890123456789\x7f\0\0\x02".to_vec();
+            nodes.extend_from_slice(&node.local_addr().unwrap().port().to_be_bytes());
+            router.send_to(&response(tid, &nodes), addr).await.unwrap();
+            let (addr, tid) = request(&node, b"get_peers").await;
+            let values =
+                b"6:valuesl6:\x7f\0\0\x01\x1a\xe16:\x7f\0\0\x01\x1a\xe16:\x0a\0\0\x01\x1a\xe1e";
+            node.send_to(&response(tid, values), addr).await.unwrap();
+        };
+        timeout(Duration::from_secs(5), async {
+            let (result, _) = tokio::join!(lookup([7; 20], &tx, &seeds), responder);
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(rx.try_recv().unwrap(), Addr::new(Ipv4Addr::LOCALHOST, 6881));
+        assert!(rx.try_recv().is_err());
+    }
+}

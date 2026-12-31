@@ -1,33 +1,47 @@
 # FramePeek · 帧览
 
-面向 Windows 和 Android 的磁力链接与 BT 种子预览工具。目标是先看文件目录，再按需查看图片或选定时间的单帧画面。
+**v0.2.0** 支持在 Windows 和 Android 上获取磁力链接的真实文件目录，也可以离线打开本地 `.torrent`。当前仅请求目录元数据，图片预览和视频取帧仍使用内置的山湖示例。
 
-**v0.1.0 是离线界面原型。** 可以读取本地种子目录。示例中的山湖画面由 Canvas 绘制，当前版本没有接入 BT 节点、下载器或视频解码器。
+![通过本地测试节点读取的磁力目录和分类统计](docs/directory.png)
 
-![帧览桌面端的文件树和时间轴示例](docs/desktop.png)
+## 查看文件目录
 
-## 试用界面
+1. 在客户端粘贴 `magnet:?` 链接，点击「解析链接」。也可以点击「打开种子」或拖入本地种子文件。
+2. 解析时可以查看已发现的节点数和元数据接收进度。获取目录后，程序会结束此次查找并关闭节点连接。可随时取消、重试或切换资源。
+3. 展开文件夹，按名称搜索或按类型筛选。电脑上可以点击「目录概览」里的分类，查看该类文件。点击文件只显示名称、路径和大小。
+
+没有活跃节点、网络限制 UDP/TCP 或节点不提供元数据时，目录可能无法获取。可尝试本地种子文件。解析最多等待 60 秒。
+
+**验证范围**  Windows 端通过本地 Tracker 和 WebTorrent 协议节点完成了目录读取、取消和重试测试，未发送媒体请求。使用 Arch Linux 官方磁力链接进行公网测试时，DHT 找到了候选节点，但未在超时时间内取回目录。Android ARM64 调试包尚未在真机验证。
+
+## 离线网页和交互示例
+
+**双击 HTML 或使用 `pnpm dev` 打开的网页只在本机识别磁力名称和哈希。** 联网获取目录请运行 Windows 或 Android 客户端。网页也可离线加载本地种子。
+
+![文件树和示例时间轴](docs/desktop.png)
 
 已有离线版时，直接双击 `portable/index.html` 即可。这个文件可以单独复制，使用时无需启动服务器。首次下载源码后，先按下方说明安装依赖并运行 `pnpm portable`。生成后，双击项目根目录的 `index.html` 也会自动打开离线版。修改源码后请重新构建，或用 `pnpm dev` 实时预览。
 
 - 选择示例视频后，点击时间轴或拖动后松开，查看所选位置的画面。点击百分比刻度可以直接跳转。
 - 点击「前后 5 秒」切换模拟取帧范围，可选前后各 2、5、15 秒。首尾位置会自动截断。
 - 点击示例照片查看图片，使用预览区右上角的按钮放大或切换文件。
-- 使用「打开种子」选择本地 `.torrent` 文件，也可以在电脑上拖入。支持文件名搜索、按类型筛选和折叠目录。
-- 粘贴磁力链接只会在本机识别名称和哈希。没有向第三方查询资源的功能。
 
 <details>
 <summary>手机布局</summary>
 
+<img src="docs/mobile-directory.png" width="332" alt="手机宽度的文件列表">
 <img src="docs/mobile.png" width="360" alt="手机宽度的界面预览">
 
 </details>
 
-## 本地数据
+## 支持范围和隐私
 
-只读取用户选中的种子元数据，单文件上限为 8 MiB。优先解析 v1 文件列表，也支持混合种子和基本的 v2 文件树。文件名按 UTF-8 解码，无法安全显示的路径可能会被跳过。目录信息不能用来判断种子是否完整或资源是否可用。
-
-应用只在本机保存主题和模拟取帧范围。输入的链接和目录不写入使用历史。
+- 磁力链接支持 v1 的 40 位十六进制或 32 位 Base32 `btih`，以及包含 `btih` 的混合链接。纯 v2 磁力链接暂不支持。链接上限 16 KiB。
+- 点击解析后才联网。客户端通过 IPv4 只读 DHT、链接内最多 12 个 HTTP(S) / UDP Tracker 及最多 8 个 `x.pe` IPv4 地址发现节点。对端可能看到出口 IP 和资源标识。程序不读取系统 HTTP 代理设置，系统 VPN 或 TUN 仍可能影响连接。
+- 搜索不调用第三方磁力索引服务。DHT 只查询，不发送 `announce_peer`。Tracker 会收到一次常规 announce 查询，可能临时记录客户端。程序不监听入站连接，不做种，不发送媒体分片请求。
+- Rust 端通过 TCP 协商 [BEP 10](https://www.bittorrent.org/beps/bep_0010.html) 和 [BEP 9](https://www.bittorrent.org/beps/bep_0009.html)，校验完整 info 字典的 SHA-1 后再交给前端解析。元数据上限 8 MiB，进度按单个来源计算。发现节点、并发尝试和重试会产生额外流量。
+- 本地种子不联网。支持 v1、混合种子和基本的 v2 文件树，上限 8 MiB。文件名按 UTF-8 解码，无法安全显示的路径可能会被跳过。能列出目录并不保证资源可下载。
+- 应用只保存主题和模拟取帧范围。链接和目录不写入历史。取消或失败后，链接仅在内存中保留以供重试。
 
 ## 运行与构建
 
@@ -36,7 +50,9 @@
 ```sh
 pnpm install --frozen-lockfile
 pnpm test
-pnpm dev
+pnpm build
+cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+pnpm tauri dev
 ```
 
 | 目标 | 命令 | 输出 |
@@ -44,6 +60,8 @@ pnpm dev
 | 单文件离线界面 | `pnpm portable` | `portable/index.html` |
 | Windows 开发 | `pnpm tauri dev` | 本机窗口 |
 | Windows 可执行文件 | `pnpm tauri build --no-bundle` | `src-tauri/target/release/framepeek.exe` |
+
+Rust 单元测试使用本地回环网络，覆盖节点发现、元数据分块、取消和哈希不符等情况。需要在客户端联调本地节点时可运行 `pnpm tauri dev --features local-fixtures`。该特性会关闭公网查询并仅允许回环地址，发布构建请保持默认配置。
 
 Windows 运行时需要 Microsoft Edge WebView2。设置过 `CARGO_TARGET_DIR` 时，程序在相应目录的 `release` 下。
 
@@ -63,8 +81,7 @@ pnpm tauri android build --debug --apk --target aarch64
 
 ## 下一步
 
-1. 接入磁力元数据解析，验证浏览目录和打开视频时均未请求媒体分片。
-2. 接入图片按需读取与缩略图缓存。
-3. 用有时间码的测试视频验证按时长定位、分段取帧、取消请求和流量上限。
+1. 接入图片按需读取与缩略图缓存。
+2. 用有时间码的测试视频验证按时长定位、分段取帧、取消请求和流量上限。
 
 前端组件许可见 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)。

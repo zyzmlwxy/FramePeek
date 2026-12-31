@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   ArrowRight,
   Check,
@@ -11,6 +11,7 @@ import {
   Folder,
   FolderOpen,
   Image as Picture,
+  Info,
   Link2,
   ListFilter,
   Moon,
@@ -29,7 +30,10 @@ import {
   PanelLeftOpen,
 } from '@lucide/vue'
 import { bytes, inspectMagnet, kind, rows, sample, type Collection, type Entry } from './media'
+import { cancelMagnet, native, resolveMagnet, type Lookup } from './magnet'
+import DirectorySummary from './DirectorySummary.vue'
 import { parseTorrent } from './torrent'
+import MagnetPanel from './MagnetPanel.vue'
 import PreviewPane from './PreviewPane.vue'
 import logo from '../brand.svg'
 import notices from '../THIRD_PARTY_NOTICES.txt?raw'
@@ -39,6 +43,11 @@ const demo = ref(true)
 const featured = ref(true)
 const current = ref<Entry | null>(sample.files[0])
 const magnet = ref<ReturnType<typeof inspectMagnet> | null>(null)
+const lookup = ref<Lookup | null>(null)
+// The submitted link stays in memory only, for retrying the same request.
+const pendingLink = ref('')
+const fromMagnet = ref(false)
+let epoch = 0
 const link = ref('')
 const error = ref('')
 const search = ref('')
@@ -54,6 +63,13 @@ const tree = computed(() => rows(data.value.files, search.value, collapsed.value
 const displayed = computed(() => tree.value.flatMap((row) => (row.entry ? [row.entry] : [])))
 const selectedIndex = computed(() => displayed.value.findIndex((f) => f.path === current.value?.path))
 const total = computed(() => bytes(data.value.files.reduce((n, f) => n + f.size, 0)))
+const status = computed(() => {
+  if (lookup.value?.status === 'resolving') return { lead: '联网解析中', detail: '仅获取目录' }
+  if (!lookup.value && !magnet.value && fromMagnet.value) {
+    return { lead: '目录已校验', detail: '未请求媒体分片' }
+  }
+  return { lead: '本地模式', detail: '未连接 BT 网络' }
+})
 const fileInput = ref<HTMLInputElement>()
 const receiver = ref<HTMLElement>()
 const menu = ref<HTMLDialogElement>()
@@ -76,6 +92,10 @@ onMounted(() => {
   }
   ready.value = true
 })
+onBeforeUnmount(() => {
+  invalidate()
+  pendingLink.value = ''
+})
 watch([light, seconds], () => {
   try {
     localStorage.setItem('theme', light.value ? 'light' : 'dark')
@@ -92,15 +112,28 @@ function toggleFolder(path: string) {
   if (collapsed.value.has(path)) collapsed.value.delete(path)
   else collapsed.value.add(path)
 }
-function resetView() {
+function clearView() {
   collapsed.value.clear()
   search.value = ''
   filter.value = 'all'
-  link.value = ''
   page.value = 1
-  error.value = ''
   showTree.value = true
+}
+// Synchronously invalidate all earlier callbacks, promises and pending file reads.
+function invalidate() {
+  epoch++
+  const state = lookup.value
+  if (state?.status === 'resolving') void cancelMagnet(state.id).catch(() => {})
+  return epoch
+}
+function resetView() {
+  invalidate()
+  clearView()
+  link.value = ''
+  error.value = ''
   magnet.value = null
+  lookup.value = null
+  pendingLink.value = ''
 }
 function clearLink() {
   link.value = ''
@@ -110,9 +143,14 @@ function clearFilter() {
   search.value = ''
   filter.value = 'all'
 }
+function selectType(type: string) {
+  clearView()
+  filter.value = type
+}
 function loadSample() {
   menu.value?.close()
   resetView()
+  fromMagnet.value = false
   demo.value = true
   data.value = sample
   featured.value = true
@@ -135,30 +173,104 @@ function openModal(section: 'help' | 'settings') {
   modal.value = section
   menu.value?.showModal()
 }
-function parseLink() {
+function applyCollection(collection: Collection, magnetSource: boolean) {
+  epoch++
+  clearView()
+  link.value = ''
+  error.value = ''
+  magnet.value = null
+  lookup.value = null
+  pendingLink.value = ''
+  fromMagnet.value = magnetSource
+  demo.value = false
+  data.value = collection
+  current.value = null
+  featured.value = false
+}
+async function startLookup(raw: string, metadata: { name: string; hash: string }) {
+  if (!native) return
+  const id = invalidate()
+  pendingLink.value = raw
+  error.value = ''
+  lookup.value = {
+    status: 'resolving',
+    name: metadata.name,
+    hash: metadata.hash,
+    id,
+    phase: 'discovering',
+    peers: 0,
+    received: 0,
+    total: 0,
+  }
   try {
-    const metadata = inspectMagnet(link.value)
-    resetView()
-    demo.value = false
-    magnet.value = metadata
-    current.value = null
-    data.value = { name: metadata.name, files: [] }
+    const collection = await resolveMagnet(raw, id, (progress) => {
+      const state = lookup.value
+      if (id === epoch && state?.status === 'resolving') Object.assign(state, progress)
+    })
+    if (id === epoch) applyCollection(collection, true)
+  } catch (e) {
+    if (id !== epoch) return
+    lookup.value = {
+      ...metadata,
+      status: 'failed',
+      message: e instanceof Error && e.message ? e.message : '解析失败，请稍后重试',
+    }
+  }
+}
+function cancelLookup() {
+  const state = lookup.value
+  if (!state || state.status !== 'resolving') return
+  invalidate()
+  lookup.value = { status: 'cancelled', name: state.name, hash: state.hash }
+}
+function retryLookup() {
+  const state = lookup.value
+  const raw = pendingLink.value
+  if (!state || state.status === 'resolving' || !raw) return
+  startLookup(raw, { name: state.name, hash: state.hash })
+}
+function parseLink() {
+  let metadata: ReturnType<typeof inspectMagnet>
+  try {
+    metadata = inspectMagnet(link.value)
   } catch (e) {
     error.value = e instanceof Error ? e.message : '链接解析失败'
+    return
   }
+  const raw = link.value.trim()
+  resetView()
+  if (!native) {
+    fromMagnet.value = false
+    demo.value = false
+    data.value = { name: metadata.name, files: [] }
+    current.value = null
+    magnet.value = metadata
+    return
+  }
+  startLookup(raw, metadata)
 }
 async function openFile(file?: File) {
   if (!file) return
+  if (!file.name.toLowerCase().endsWith('.torrent')) {
+    error.value = '请选择 .torrent 格式的种子文件'
+    return
+  }
+  if (file.size > 8 * 1024 ** 2) {
+    error.value = '请选择不超过 8 MB 的种子文件'
+    return
+  }
+  const ticket = invalidate()
+  lookup.value = null
+  pendingLink.value = ''
+  error.value = ''
   try {
-    if (!file.name.toLowerCase().endsWith('.torrent')) throw new Error('请选择 .torrent 格式的种子文件')
-    if (file.size > 8 * 1024 ** 2) throw new Error('请选择不超过 8 MB 的种子文件')
-    const content = parseTorrent(new Uint8Array(await file.arrayBuffer()))
+    const buffer = await file.arrayBuffer()
+    if (ticket !== epoch) return
+    const content = parseTorrent(new Uint8Array(buffer))
     if (!content.files.length) throw new Error('此种子没有可显示的文件')
-    resetView()
-    demo.value = false
-    data.value = content
-    current.value = null
+    applyCollection(content, false)
   } catch (e) {
+    if (ticket !== epoch) return
     error.value = e instanceof Error ? e.message : '读取文件失败，请检查种子格式'
   }
 }
@@ -191,7 +303,7 @@ function drop(e: DragEvent) {
           <span>帧览</span>
         </div>
         <div class="group nav push">
-          <button v-if="!demo" class="sample-link" @click="loadSample">
+          <button v-if="!demo || lookup || magnet" class="sample-link" @click="loadSample">
             <Library :size="16" />查看示例
           </button>
           <button v-else class="sample-link" title="重置示例" @click="loadSample">
@@ -253,14 +365,28 @@ function drop(e: DragEvent) {
           @change="onFile"
         />
       </form>
+      <p v-if="native" class="source-note">
+        <Info :size="14" />
+        <span>解析磁力链接时仅获取目录。节点和 Tracker 可见你的 IP 和资源标识。</span>
+      </p>
       <div v-if="error" class="error" role="alert">
         {{ error }}<button class="icon push" aria-label="关闭提示" @click="error = ''"><X /></button>
       </div>
-      <div v-if="magnet" class="magnet-details panel">
+      <MagnetPanel
+        v-if="lookup"
+        :state="lookup"
+        @cancel="cancelLookup"
+        @retry="retryLookup"
+        @pick="fileInput?.click()"
+      />
+      <div v-else-if="magnet" class="magnet-details panel">
         <Magnet :size="36" />
         <h2>{{ magnet.name }}</h2>
         <code>{{ magnet.hash }}</code>
-        <p>已在本地识别链接。当前版本未连接 BT 网络，无法从磁力链接获取文件列表。</p>
+        <p>
+          已在本地识别名称和哈希。网页版不连接 BT 网络，联网获取文件目录需要
+          <strong>Windows 或 Android 客户端</strong>。
+        </p>
         <button class="open-file" @click="fileInput?.click()">
           <FolderInput :size="18" />改用 .torrent 文件
         </button>
@@ -367,18 +493,12 @@ function drop(e: DragEvent) {
             @move="move"
             @settings="openModal('settings')"
           />
-          <div v-else class="panel waiting">
-            <FileUp :size="40" />
-            <h2>已读取 {{ data.files.length }} 个文件</h2>
-            <p>选择文件查看信息。当前仅支持本地读取目录。</p>
-          </div>
+          <DirectorySummary v-else :data="data" :filter="filter" :total="total" @select="selectType" />
         </section>
       </main>
       <footer>
-        <ShieldCheck :size="15" />本地模式<span class="dot"></span>未连接 BT 网络<span
-          class="push version"
-          >FramePeek 0.1.0</span
-        >
+        <ShieldCheck :size="15" />{{ status.lead }}<span class="dot"></span>{{ status.detail
+        }}<span class="push version">FramePeek 0.2.0</span>
       </footer>
       <dialog ref="menu" aria-label="选项" @click.self="menu?.close()">
         <div class="dialog-inner">
@@ -401,15 +521,23 @@ function drop(e: DragEvent) {
             <button class="primary" @click="menu?.close()">完成</button>
           </div>
           <div v-else class="dialog-content help">
-            <h3>浏览种子</h3>
-            <p>
-              打开本地 .torrent 文件即可查看文件名和大小。支持不超过 8 MB 的 v1
-              和混合种子。磁力链接仅识别名称和哈希。
+            <h3>磁力链接与种子</h3>
+            <p v-if="native">
+              粘贴 BT v1 或混合磁力链接，点击「解析链接」联网获取文件目录。解析最多等待 60 秒，可取消或重试。成功后可搜索文件、按类型筛选或折叠文件夹。
             </p>
+            <p v-else>
+              网页版仅在本地识别磁力链接的名称和哈希，不连接 BT 网络。联网获取文件目录需要
+              Windows 或 Android 客户端。
+            </p>
+            <p>直接打开本地 .torrent 文件可离线浏览目录，支持 v1、混合种子和基本的 v2 文件树。元数据上限为 8 MiB。</p>
             <h3>体验示例</h3>
             <p>选择示例视频，点击时间轴或拖动后松开，查看对应时刻的插画。选择照片可直接查看示例图。</p>
             <h3>隐私</h3>
-            <p>当前版本不连接 BT 网络，不保存链接和目录。实际网络预览尚未接入。</p>
+            <p v-if="native">
+              解析时会直连 DHT、Tracker 和节点，对方可见你的 IP 和资源标识。应用不请求媒体分片，不做种。取消或失败时，链接仅在内存中保留以供重试。
+            </p>
+            <p v-else>网页版不连接 BT 网络。</p>
+            <p>应用只在本机保存主题和模拟取帧范围。</p>
             <details>
               <summary>第三方组件许可</summary>
               <pre>{{ notices }}</pre>

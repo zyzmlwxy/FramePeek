@@ -722,7 +722,6 @@ h1 {
   border: 1px solid var(--line);
 }
 .placeholder,
-.waiting,
 .magnet-details {
   display: flex;
   flex-direction: column;
@@ -734,7 +733,6 @@ h1 {
   overflow-wrap: anywhere;
 }
 .placeholder,
-.waiting p,
 .magnet-details p {
   color: var(--muted);
   font-size: 14px;
@@ -744,23 +742,344 @@ h1 {
   font-weight: 600;
   max-width: 100%;
 }
-.waiting {
-  height: 100%;
+.placeholder:has(.path-detail) {
+  min-width: 0;
+  max-height: 100%;
+  padding: 12px;
+  gap: 8px;
+}
+.path-detail {
+  overflow: auto;
+  max-height: 5em;
+  user-select: text;
 }
 .magnet-details {
   min-height: 400px;
+  padding: 28px 24px;
 }
-.magnet-details svg,
-.waiting svg {
+.magnet-details h2 {
+  font-size: 20px;
+  line-height: 1.35;
+  font-weight: 650;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.magnet-details p {
+  max-width: 560px;
+  line-height: 1.7;
+}
+.magnet-details p strong {
+  color: var(--soft);
+  font-weight: 600;
+}
+.magnet-details svg {
   color: var(--accent);
 }
 .magnet-details code {
+  display: block;
   color: var(--soft);
   overflow-wrap: anywhere;
+  word-break: break-word;
   max-width: 100%;
+  font-size: 13px;
+  line-height: 1.6;
 }
 .magnet-details .open-file {
   height: 42px;
+}
+.magnet-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 400px;
+  padding: 26px max(26px, calc((100% - 760px) / 2));
+  overflow-wrap: anywhere;
+}
+.magnet-intro {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  min-width: 0;
+}
+.magnet-symbol {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
+  border-radius: 12px;
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+.magnet-symbol.failed {
+  border: 1px solid var(--line2);
+  background: var(--well);
+  color: var(--accent);
+}
+.magnet-symbol.cancelled {
+  background: var(--raised);
+  color: var(--muted);
+}
+.magnet-heading {
+  flex: 1;
+  min-width: 0;
+}
+.magnet-heading h2 {
+  font-size: 19px;
+  line-height: 1.3;
+  font-weight: 660;
+  letter-spacing: -0.2px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.magnet-name {
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.magnet-hash {
+  display: block;
+  max-width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--well);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+.stages {
+  display: flex;
+  align-items: center;
+  margin: 2px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.stages li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  color: var(--faint);
+  font-size: 13px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.stages li:last-child {
+  flex: 0 0 auto;
+}
+.stages li::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  min-width: 10px;
+  margin: 0 10px;
+  background: var(--line2);
+}
+.stages li:last-child::after {
+  display: none;
+}
+.stage-mark {
+  display: grid;
+  place-items: center;
+  width: 23px;
+  height: 23px;
+  flex-shrink: 0;
+  border: 1px solid var(--line2);
+  border-radius: 50%;
+  background: var(--well);
+  color: var(--faint);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.stages li.done {
+  color: var(--soft);
+}
+.stages li.done .stage-mark {
+  border-color: transparent;
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+.stages li.active {
+  color: var(--main);
+  font-weight: 600;
+}
+.stages li.active .stage-mark {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+  color: var(--accent);
+  box-shadow: 0 0 0 3px #fb814c18;
+}
+.reading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--soft);
+  font-size: 13px;
+}
+.reading-percent {
+  flex-shrink: 0;
+  color: var(--accent);
+  font-size: 16px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.progress {
+  position: relative;
+  height: 8px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--line);
+}
+.progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
+.progress.unknown .progress-fill {
+  width: 36%;
+  animation: peek-scan 1.4s ease-in-out infinite;
+}
+@keyframes peek-scan {
+  from {
+    transform: translateX(-110%);
+  }
+  to {
+    transform: translateX(310%);
+  }
+}
+.reading-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin: 0;
+}
+.reading-stats div {
+  min-width: 0;
+  padding: 10px 13px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--well);
+}
+.reading-stats dt {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.reading-stats dd {
+  margin: 2px 0 0;
+  color: var(--main);
+  font-size: 15px;
+  font-weight: 620;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.metric-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.65;
+}
+.metric-note svg {
+  margin-top: 3px;
+  flex-shrink: 0;
+  color: var(--faint);
+}
+.magnet-result {
+  padding: 11px 13px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--well);
+  color: var(--soft);
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.magnet-result.failed {
+  border-color: #ff865645;
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+.magnet-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: auto;
+  padding-top: 2px;
+}
+.magnet-button {
+  height: 40px;
+  padding: 0 16px;
+  gap: 7px;
+  border: 1px solid var(--line2);
+  border-radius: 9px;
+  background: var(--panel);
+  color: var(--soft);
+  font-size: 13px;
+  font-weight: 550;
+}
+.magnet-button svg {
+  color: var(--soft);
+}
+.magnet-button:not(:disabled):hover {
+  border-color: var(--faint);
+  background: var(--hover);
+  color: var(--main);
+}
+.magnet-button:not(:disabled):hover svg {
+  color: var(--main);
+}
+.magnet-button.accent {
+  border-color: transparent;
+  background: var(--primary);
+  color: #27150c;
+  font-weight: 650;
+}
+.magnet-button.accent svg,
+.magnet-button.accent:not(:disabled):hover svg {
+  color: #27150c;
+}
+.magnet-button.accent:not(:disabled):hover {
+  border-color: transparent;
+  background: #ff9d73;
+  color: #27150c;
+}
+.source-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin: -10px 2px 15px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.source-note svg {
+  margin-top: 3px;
+  flex-shrink: 0;
+  color: var(--faint);
+}
+@media (prefers-reduced-motion: reduce) {
+  .progress.unknown .progress-fill {
+    width: 100%;
+    opacity: 0.35;
+    animation: none;
+  }
+  .progress-fill {
+    transition: none;
+  }
 }
 footer {
   color: var(--faint);
@@ -920,6 +1239,9 @@ body:has(.expanded) {
   }
   .source {
     margin-bottom: 14px;
+  }
+  .source-note {
+    margin: -5px 2px 12px;
   }
   .bar {
     min-height: 50px;
@@ -1170,6 +1492,74 @@ body:has(.expanded) {
   }
   .magnet-details code {
     font-size: 12px;
+  }
+  .source-note {
+    margin: -4px 2px 12px;
+    gap: 6px;
+    font-size: 11px;
+    line-height: 1.55;
+  }
+  .magnet-panel {
+    gap: 14px;
+    min-height: 310px;
+    padding: 18px 16px;
+  }
+  .magnet-intro {
+    gap: 11px;
+  }
+  .magnet-symbol {
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+  }
+  .magnet-symbol svg {
+    width: 19px;
+    height: 19px;
+  }
+  .magnet-heading h2 {
+    font-size: 16px;
+  }
+  .magnet-name {
+    font-size: 12px;
+  }
+  .magnet-hash {
+    padding: 6px 9px;
+    font-size: 11px;
+  }
+  .stages li {
+    gap: 6px;
+    font-size: 12px;
+  }
+  .stages li::after {
+    min-width: 5px;
+    margin: 0 6px;
+  }
+  .stage-mark {
+    width: 20px;
+    height: 20px;
+    font-size: 10px;
+  }
+  .reading {
+    font-size: 12px;
+  }
+  .reading-percent {
+    font-size: 15px;
+  }
+  .reading-stats div {
+    padding: 8px 10px;
+  }
+  .reading-stats dt {
+    font-size: 11px;
+  }
+  .reading-stats dd {
+    font-size: 14px;
+  }
+  .metric-note {
+    font-size: 11px;
+  }
+  .magnet-button {
+    height: 42px;
+    padding: 0 14px;
   }
   .version {
     font-size: 11px;

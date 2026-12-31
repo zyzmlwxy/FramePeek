@@ -36,10 +36,10 @@ const drawing = ref<HTMLCanvasElement>()
 const expanded = ref(false)
 const canShow = computed(() => props.demo && frame.value !== null && type.value !== 'other')
 const schedule = computed(() => plan(duration.value, position.value, props.seconds))
-const format = computed(() => title.value.split('.').pop()?.toUpperCase())
+const format = computed(() => title.value.match(/\.([A-Za-z0-9]{1,12})$/)?.[1].toUpperCase() ?? '文件')
 const showWindow = computed(() => duration.value && frame.value !== null)
 const summary = computed(() => {
-  if (!props.demo) return '种子里只有文件信息，尚未接入内容预览。'
+  if (!props.demo) return '当前仅提供文件信息，未下载文件内容。'
   return type.value === 'other' ? '暂不支持此文件类型' : '点击下方时间轴，查看对应画面'
 })
 
@@ -151,7 +151,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', closeExpanded))
         <div v-else class="placeholder">
           <ScanLine v-if="type === 'video' && demo" :size="42" />
           <Info v-else :size="36" />
-          <h3>{{ !demo ? '仅显示文件信息' : type === 'video' ? '等待选择画面' : title }}</h3>
+          <h3 v-if="!demo" class="path-detail">{{ item.path }}</h3>
+          <h3 v-else>{{ type === 'video' ? '等待选择画面' : title }}</h3>
           <span>{{ summary }}</span>
         </div>
       </div>
