@@ -19,15 +19,15 @@ const MAX_SIZE: usize = 8 * 1024 * 1024;
 const PIPELINE: usize = 4;
 
 pub(crate) async fn fetch(
+    route: crate::net::PeerRoute,
     addr: SocketAddrV4,
     hash: [u8; 20],
     peer_id: [u8; 20],
     slots: &Semaphore,
     progress: impl FnMut(usize, usize),
 ) -> Result<Vec<u8>> {
-    ensure!(crate::net::allowed(addr), "blocked destination");
     let (mut socket, remote_id, size) = timeout(Duration::from_secs(9), async {
-        let mut s = TcpStream::connect(addr).await?;
+        let mut s = route.connect(addr).await?;
         s.set_nodelay(true)?;
         let (id, size) = handshake(&mut s, &hash, &peer_id).await?;
         Ok::<_, anyhow::Error>((s, id, size))

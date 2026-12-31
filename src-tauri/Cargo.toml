@@ -29,5 +29,12 @@ tauri = { version = "2", features = [] }
 tokio = { version = "1", features = ["net", "io-util", "macros", "rt", "sync", "time"] }
 url = "2"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+] }
+
 [profile.release]
 strip = true

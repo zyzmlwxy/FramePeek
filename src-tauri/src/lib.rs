@@ -1,4 +1,6 @@
 mod bencode;
+#[cfg(windows)]
+mod direct;
 mod discovery;
 mod magnet;
 mod net;
@@ -31,9 +33,15 @@ impl Active {
 }
 
 #[tauri::command]
+fn supports_peer_direct() -> bool {
+    cfg!(windows)
+}
+
+#[tauri::command]
 async fn resolve_magnet(
     link: String,
     id: u32,
+    direct_peers: Option<bool>,
     progress: Channel<magnet::Progress>,
     active: tauri::State<'_, Active>,
 ) -> Result<Response, &'static str> {
@@ -41,7 +49,7 @@ async fn resolve_magnet(
     let result = tokio::select! {
         biased;
         _ = cancelled => Err("已取消解析"),
-        result = magnet::resolve(&link, |p| { let _ = progress.send(p); }) => result,
+        result = magnet::resolve(&link, direct_peers.unwrap_or(false), |p| { let _ = progress.send(p); }) => result,
     };
     active.clear(id);
     result.map(Response::new)
@@ -56,7 +64,11 @@ fn cancel_magnet(id: u32, active: tauri::State<'_, Active>) {
 pub fn run() {
     tauri::Builder::default()
         .manage(Active::default())
-        .invoke_handler(tauri::generate_handler![resolve_magnet, cancel_magnet])
+        .invoke_handler(tauri::generate_handler![
+            resolve_magnet,
+            cancel_magnet,
+            supports_peer_direct
+        ])
         .run(tauri::generate_context!())
         .expect("failed to run FramePeek");
 }

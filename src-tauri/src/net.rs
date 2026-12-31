@@ -1,4 +1,42 @@
 use std::net::SocketAddrV4;
+use tokio::net::TcpStream;
+
+// Only peer handshakes use this route. DNS, DHT and trackers always use
+// the OS route. Never retry a failed direct socket on another interface.
+#[derive(Clone, Copy)]
+pub(crate) enum PeerRoute {
+    System,
+    #[cfg(windows)]
+    Direct(crate::direct::Adapter),
+}
+
+impl PeerRoute {
+    pub(crate) fn select(direct: bool) -> Result<Self, &'static str> {
+        if !direct {
+            return Ok(Self::System);
+        }
+        if cfg!(any(test, feature = "local-fixtures")) {
+            return Err("本地测试模式不支持直连");
+        }
+        #[cfg(windows)]
+        {
+            crate::direct::select()
+                .map(Self::Direct)
+                .ok_or("找不到可直连的物理网卡，请检查 Wi-Fi 或有线网络后重试")
+        }
+        #[cfg(not(windows))]
+        Err("当前平台不支持直连")
+    }
+
+    pub(crate) async fn connect(self, addr: SocketAddrV4) -> anyhow::Result<TcpStream> {
+        anyhow::ensure!(allowed(addr), "blocked destination");
+        match self {
+            Self::System => Ok(TcpStream::connect(addr).await?),
+            #[cfg(windows)]
+            Self::Direct(adapter) => adapter.connect(addr).await,
+        }
+    }
+}
 
 // Magnet links, DNS answers, DHT replies and tracker results are all untrusted.
 // Apply the same policy to the actual destination of every socket.
@@ -39,6 +77,13 @@ fn public(ip: std::net::Ipv4Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn route_is_per_request_and_fails_closed_in_loopback_tests() {
+        assert!(matches!(PeerRoute::select(false), Ok(PeerRoute::System)));
+        assert!(PeerRoute::select(true).is_err());
+        assert!(matches!(PeerRoute::select(false), Ok(PeerRoute::System)));
+    }
+
     #[test]
     fn block_local_and_reserved_destinations() {
         for ip in [

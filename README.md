@@ -12,7 +12,17 @@
 
 没有活跃节点、网络限制 UDP/TCP 或节点不提供元数据时，目录可能无法获取。可尝试本地种子文件。解析最多等待 60 秒。
 
-**验证范围**  Windows 端通过本地 Tracker 和 WebTorrent 协议节点完成了目录读取、取消和重试测试，未发送媒体请求。使用 Arch Linux 官方磁力链接进行公网测试时，DHT 找到了候选节点，但未在超时时间内取回目录。Android ARM64 调试包尚未在真机验证。
+### Windows 上使用代理或 VPN
+
+默认沿用系统路由。即使关闭了 Windows 系统代理，TUN 仍可能接管 BT 连接。如果已发现节点却取不到目录，可以在输入框下勾选「仅本次直连」，再点击「解析链接」或「重试」。
+
+- 直连时，提供目录的 BT 节点可能看到你的宽带出口 IP 和资源标识。需要隐藏宽带 IP 时，请保持关闭。
+- 选项只对一次提交有效，重试需重新勾选。程序从有 IPv4 默认路由的物理 Wi-Fi 和以太网卡中选择路由成本最低的一张，只绑定此次连接 BT 节点的 TCP 套接字。无法直连时不会自动改用其他出口。程序不改系统路由或代理配置。
+- DNS、DHT 和 Tracker 仍走系统路由。如果连节点都找不到，直连选项可能无效。Android 继续使用系统路由。
+
+**验证范围**  Windows 客户端使用 [Arch Linux 官方磁力链接](https://archlinux.org/download/) 进行了公网测试。在测试网络中，TUN 代理路径上的 BT 握手失败。保留 TUN 开启并勾选「仅本次直连」后，客户端通过 DHT 找到节点，成功校验并展示了 ISO 文件目录，没有请求 ISO 分片。不同资源和网络的结果可能不同。
+
+本地 Tracker 和 WebTorrent 协议节点测试覆盖了目录读取、取消、重试和请求类型检查。Android ARM64 调试包已完成构建和签名检查，尚未在真机验证。
 
 ## 离线网页和交互示例
 
@@ -62,6 +72,8 @@ pnpm tauri dev
 | Windows 可执行文件 | `pnpm tauri build --no-bundle` | `src-tauri/target/release/framepeek.exe` |
 
 Rust 单元测试使用本地回环网络，覆盖节点发现、元数据分块、取消和哈希不符等情况。需要在客户端联调本地节点时可运行 `pnpm tauri dev --features local-fixtures`。该特性会关闭公网查询并仅允许回环地址，发布构建请保持默认配置。
+
+在有线或 Wi-Fi 已连接的 Windows 上，可运行 `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- --include-ignored` 同时验证网卡绑定。该检查不连接公网节点。
 
 Windows 运行时需要 Microsoft Edge WebView2。设置过 `CARGO_TARGET_DIR` 时，程序在相应目录的 `release` 下。
 

@@ -76,7 +76,7 @@ async fn exchange(corrupt: bool, oversize: bool) {
     let events = Mutex::new(Vec::new());
     let ((), result) = tokio::join!(
         serve(listener, hash, info.clone(), advertised),
-        magnet::resolve(&link, |p| events.lock().unwrap().push(p))
+        magnet::resolve(&link, false, |p| events.lock().unwrap().push(p))
     );
     if corrupt || oversize {
         assert!(result.is_err());
@@ -123,7 +123,7 @@ async fn cancellation_closes_tcp_and_stale_cancel_is_ignored() {
     let client = async {
         tokio::select! {
             _ = second => {},
-            _ = magnet::resolve(&link,|_|{}) => panic!("expected cancellation"),
+            _ = magnet::resolve(&link, false, |_|{}) => panic!("expected cancellation"),
         }
     };
     let remote = async {

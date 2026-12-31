@@ -1,4 +1,8 @@
-use crate::{discovery, net::allowed, peer, tracker};
+use crate::{
+    discovery,
+    net::{allowed, PeerRoute},
+    peer, tracker,
+};
 use data_encoding::{BASE32, HEXLOWER_PERMISSIVE};
 use futures_util::{
     stream::{self, FuturesUnordered},
@@ -117,9 +121,11 @@ async fn discover(input: Magnet, peer_id: [u8; 20], tx: mpsc::Sender<SocketAddrV
 // cancellation or timeout also tears down competing searches and connections.
 pub(crate) async fn resolve(
     input: &str,
+    direct_peers: bool,
     notify: impl Fn(Progress) + Sync,
 ) -> Result<Vec<u8>, &'static str> {
     let input = parse(input)?;
+    let route = PeerRoute::select(direct_peers)?;
     let hash = input.hash;
     let mut peer_id: [u8; 20] = rand::random();
     peer_id[..8].copy_from_slice(b"-FP0200-");
@@ -179,7 +185,7 @@ pub(crate) async fn resolve(
                         p.phase = "connecting";
                         notify(*p);
                     }
-                    pending.push(peer::fetch(addr, hash, peer_id, &slots, report));
+                    pending.push(peer::fetch(route, addr, hash, peer_id, &slots, report));
                 } else {
                     more_peers = false;
                 }

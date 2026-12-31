@@ -30,7 +30,13 @@ import {
   PanelLeftOpen,
 } from '@lucide/vue'
 import { bytes, inspectMagnet, kind, rows, sample, type Collection, type Entry } from './media'
-import { cancelMagnet, native, resolveMagnet, type Lookup } from './magnet'
+import {
+  cancelMagnet,
+  native,
+  resolveMagnet,
+  supportsPeerDirect,
+  type Lookup,
+} from './magnet'
 import DirectorySummary from './DirectorySummary.vue'
 import { parseTorrent } from './torrent'
 import MagnetPanel from './MagnetPanel.vue'
@@ -44,6 +50,10 @@ const featured = ref(true)
 const current = ref<Entry | null>(sample.files[0])
 const magnet = ref<ReturnType<typeof inspectMagnet> | null>(null)
 const lookup = ref<Lookup | null>(null)
+const peerSupported = ref(false)
+const peerDirect = ref(false)
+const resolving = computed(() => lookup.value?.status === 'resolving')
+const usingDirect = computed(() => lookup.value?.status === 'resolving' && lookup.value.direct)
 // The submitted link stays in memory only, for retrying the same request.
 const pendingLink = ref('')
 const fromMagnet = ref(false)
@@ -64,7 +74,8 @@ const displayed = computed(() => tree.value.flatMap((row) => (row.entry ? [row.e
 const selectedIndex = computed(() => displayed.value.findIndex((f) => f.path === current.value?.path))
 const total = computed(() => bytes(data.value.files.reduce((n, f) => n + f.size, 0)))
 const status = computed(() => {
-  if (lookup.value?.status === 'resolving') return { lead: '联网解析中', detail: '仅获取目录' }
+  if (usingDirect.value) return { lead: '直连 BT 节点中', detail: '仅获取目录' }
+  if (resolving.value) return { lead: '联网解析中', detail: '仅获取目录' }
   if (!lookup.value && !magnet.value && fromMagnet.value) {
     return { lead: '目录已校验', detail: '未请求媒体分片' }
   }
@@ -82,7 +93,7 @@ const page = ref(1)
 const size = 200
 const visible = computed(() => tree.value.slice(0, page.value * size))
 const ready = ref(false)
-onMounted(() => {
+onMounted(async () => {
   try {
     light.value = localStorage.getItem('theme') === 'light'
     const saved = Number(localStorage.getItem('radius'))
@@ -91,11 +102,16 @@ onMounted(() => {
     /* Local storage is optional in file viewers. */
   }
   ready.value = true
+  peerSupported.value = await supportsPeerDirect()
 })
 onBeforeUnmount(() => {
   invalidate()
   pendingLink.value = ''
 })
+// Editing a populated field must not carry consent to a replacement link.
+watch(link, (_, previous) => {
+  if (previous.trim()) peerDirect.value = false
+}, { flush: 'sync' })
 watch([light, seconds], () => {
   try {
     localStorage.setItem('theme', light.value ? 'light' : 'dark')
@@ -134,10 +150,17 @@ function resetView() {
   magnet.value = null
   lookup.value = null
   pendingLink.value = ''
+  peerDirect.value = false
 }
 function clearLink() {
   link.value = ''
   error.value = ''
+  peerDirect.value = false
+}
+function takeDirectChoice() {
+  const direct = peerSupported.value && peerDirect.value
+  peerDirect.value = false
+  return direct
 }
 function clearFilter() {
   search.value = ''
@@ -181,13 +204,18 @@ function applyCollection(collection: Collection, magnetSource: boolean) {
   magnet.value = null
   lookup.value = null
   pendingLink.value = ''
+  peerDirect.value = false
   fromMagnet.value = magnetSource
   demo.value = false
   data.value = collection
   current.value = null
   featured.value = false
 }
-async function startLookup(raw: string, metadata: { name: string; hash: string }) {
+async function startLookup(
+  raw: string,
+  metadata: { name: string; hash: string },
+  direct: boolean,
+) {
   if (!native) return
   const id = invalidate()
   pendingLink.value = raw
@@ -197,16 +225,22 @@ async function startLookup(raw: string, metadata: { name: string; hash: string }
     name: metadata.name,
     hash: metadata.hash,
     id,
+    direct,
     phase: 'discovering',
     peers: 0,
     received: 0,
     total: 0,
   }
   try {
-    const collection = await resolveMagnet(raw, id, (progress) => {
-      const state = lookup.value
-      if (id === epoch && state?.status === 'resolving') Object.assign(state, progress)
-    })
+    const collection = await resolveMagnet(
+      raw,
+      id,
+      (progress) => {
+        const state = lookup.value
+        if (id === epoch && state?.status === 'resolving') Object.assign(state, progress)
+      },
+      direct,
+    )
     if (id === epoch) applyCollection(collection, true)
   } catch (e) {
     if (id !== epoch) return
@@ -220,6 +254,7 @@ async function startLookup(raw: string, metadata: { name: string; hash: string }
 function cancelLookup() {
   const state = lookup.value
   if (!state || state.status !== 'resolving') return
+  peerDirect.value = false
   invalidate()
   lookup.value = { status: 'cancelled', name: state.name, hash: state.hash }
 }
@@ -227,9 +262,11 @@ function retryLookup() {
   const state = lookup.value
   const raw = pendingLink.value
   if (!state || state.status === 'resolving' || !raw) return
-  startLookup(raw, { name: state.name, hash: state.hash })
+  const direct = takeDirectChoice()
+  startLookup(raw, { name: state.name, hash: state.hash }, direct)
 }
 function parseLink() {
+  const direct = takeDirectChoice()
   let metadata: ReturnType<typeof inspectMagnet>
   try {
     metadata = inspectMagnet(link.value)
@@ -247,10 +284,11 @@ function parseLink() {
     magnet.value = metadata
     return
   }
-  startLookup(raw, metadata)
+  startLookup(raw, metadata, direct)
 }
 async function openFile(file?: File) {
   if (!file) return
+  peerDirect.value = false
   if (!file.name.toLowerCase().endsWith('.torrent')) {
     error.value = '请选择 .torrent 格式的种子文件'
     return
@@ -282,8 +320,9 @@ function onFile() {
 function drop(e: DragEvent) {
   drag.value = false
   const file = e.dataTransfer?.files[0]
+  const text = e.dataTransfer?.getData('text/plain')
   if (file) openFile(file)
-  else if (e.dataTransfer?.getData('text/plain')) link.value = e.dataTransfer.getData('text/plain')
+  else if (text) link.value = text
 }
 </script>
 
@@ -365,10 +404,21 @@ function drop(e: DragEvent) {
           @change="onFile"
         />
       </form>
-      <p v-if="native" class="source-note">
-        <Info :size="14" />
-        <span>解析磁力链接时仅获取目录。节点和 Tracker 可见你的 IP 和资源标识。</span>
-      </p>
+      <div v-if="native" class="source-meta">
+        <p class="source-note">
+          <Info :size="14" />
+          <span>仅获取目录。节点和 Tracker 可见你的 IP 和资源标识。</span>
+        </p>
+        <label
+          v-if="peerSupported"
+          class="peer-direct"
+          :class="{ on: peerDirect || usingDirect, busy: resolving }"
+        >
+          <input v-model="peerDirect" type="checkbox" :disabled="resolving" />
+          <span class="peer-direct-title">{{ usingDirect ? '本次直连中' : '仅本次直连' }}</span>
+          <span class="peer-direct-hint">直连时 BT 节点可见宽带 IP。DHT 和 Tracker 仍走系统路由。</span>
+        </label>
+      </div>
       <div v-if="error" class="error" role="alert">
         {{ error }}<button class="icon push" aria-label="关闭提示" @click="error = ''"><X /></button>
       </div>
@@ -496,7 +546,7 @@ function drop(e: DragEvent) {
           <DirectorySummary v-else :data="data" :filter="filter" :total="total" @select="selectType" />
         </section>
       </main>
-      <footer>
+      <footer :class="{ direct: usingDirect }">
         <ShieldCheck :size="15" />{{ status.lead }}<span class="dot"></span>{{ status.detail
         }}<span class="push version">FramePeek 0.2.0</span>
       </footer>
