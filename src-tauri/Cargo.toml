@@ -1,0 +1,20 @@
+[package]
+name = "framepeek"
+version = "0.1.0"
+description = "FramePeek desktop and mobile host"
+authors = ["FramePeek contributors"]
+edition = "2021"
+publish = false
+
+[lib]
+name = "framepeek_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+
+[profile.release]
+strip = true
