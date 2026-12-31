@@ -47,7 +47,7 @@ Windows 运行时需要 Microsoft Edge WebView2。设置过 `CARGO_TARGET_DIR` �
 
 ### Android ARM64
 
-准备好 JDK、Android SDK 和 NDK，设置 `JAVA_HOME`、`ANDROID_HOME` 和 `NDK_HOME`。首次生成 Android 工程后，只需重复最后一步构建。
+设置 `JAVA_HOME`、`ANDROID_HOME` 和 `NDK_HOME`。本版在 Windows 上使用 JDK 21、Android SDK Platform 36 和 37、Build Tools 36 和 37、NDK r29 构建。首次生成 Android 工程后，只需重复最后一步构建。
 
 ```sh
 rustup target add aarch64-linux-android
@@ -56,6 +56,8 @@ pnpm tauri android build --debug --apk --target aarch64
 ```
 
 生成的调试包位于 `src-tauri/gen/android/app/build/outputs/apk/`。原生工程由锁定版本的 Tauri CLI 生成，不提交构建缓存、签名密钥或本机路径。
+
+**Windows 中文路径提示**  如果 NDK 链接时报 `cannot find version script` 且路径出现乱码，建议把仓库和编译缓存放在纯英文路径。也可以在当前 PowerShell 窗口把 `$env:CARGO_TARGET_DIR` 设置为独立的英文路径，再运行构建命令。这个设置不会改变源文件位置。
 
 ## 下一步
 
