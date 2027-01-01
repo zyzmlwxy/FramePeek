@@ -30,6 +30,8 @@
 
 ## 获取试用版
 
+**v0.2.12-beta** · [Android ARM64 安装包](https://github.com/zyzmlwxy/FramePeek/releases/download/v0.2.12-beta/FramePeek-v0.2.12-android-arm64-debug.apk) · [Windows x64 便携版](https://github.com/zyzmlwxy/FramePeek/releases/download/v0.2.12-beta/FramePeek-v0.2.12-windows-x64.exe) · [预发布说明](https://github.com/zyzmlwxy/FramePeek/releases/tag/v0.2.12-beta)
+
 应用内更新使用[本项目的 GitHub Releases](https://github.com/zyzmlwxy/FramePeek/releases)。首次安装或从 v0.2.10 及更早版本启用测试版更新，需要手动安装带「检查测试版」入口的客户端。**Android 用户如需连续覆盖安装，请选择与已装测试包签名一致的 APK。**
 
 如需验证某次构建，可登录 GitHub，打开 [FramePeek CI](https://github.com/zyzmlwxy/FramePeek/actions/workflows/ci.yml)，在对应提交的成功运行底部找到 **Artifacts**，下载并解压。请核对分支和提交，只运行可信来源的构建。产物保留 14 天，不会自动进入应用更新渠道。

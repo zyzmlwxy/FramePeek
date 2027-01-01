@@ -87,4 +87,11 @@ Android 覆盖更新要求同包名、同签名且 `versionCode` 递增。测试
 bash scripts/publish-beta.sh "$RUN_ID" "$PREVIOUS_APK" "$NEW_APK" "$WINDOWS_ZIP" "$NOTES"
 ```
 
-默认仅校验，脚本会读取 GitHub 上的运行记录和归档摘要。核对内容后在同一命令末尾追加 `--publish`，创建绑定当前提交的预发布草稿。脚本检查两份附件的名称、大小、地址、SHA-256 和上传状态，再以非 Latest 的 Pre-release 公开。若中途失败，先检查已有草稿和标签，避免重复创建。不要覆盖已有标签或上传签名密钥。发布后复核[测试版列表](https://api.github.com/repos/zyzmlwxy/FramePeek/releases?per_page=30)和两个下载地址，并确认正式版渠道未发生变化。
+默认仅校验，脚本会读取 GitHub 上的运行记录和归档摘要。核对内容后，根据环境选择一种方式。所有参数都沿用上面的命令，只在末尾追加选项。
+
+- **云端分步上传**。先用 `--stage` 创建预发布草稿。脚本将已验签、允许公开的 APK 暂存为 GitHub 文件对象，核对对象 ID 后推送 `beta-draft/…` 临时分支。APK 不进入提交历史。仅限可公开的文件，绝不能上传密钥。等待[附件任务](../.github/workflows/attach-beta.yml)成功，在原提交上使用 `--finish` 再次核验并公开。确认发布完成后可清理本次临时分支。
+- **本地直接上传**。在 GitHub CLI 可对 `uploads.github.com` 认证的环境下使用 `--publish`，一次完成草稿、附件和公开步骤。
+
+附件任务只在维护者新建指定格式的分支时启动。它使用当前任务的 GitHub 令牌读取 CI 归档并写入预发布草稿，不检出或运行仓库代码，不公开草稿。常规 PR 检查仍为只读。Android 包需通过本地同签名校验，不能替换为临时签名的 CI 包。
+
+脚本在公开前后检查附件名称、大小、地址、SHA-256 和上传状态。草稿可以使用 GitHub 临时路径，公开后必须使用版本标签地址。中断后先检查已有草稿和标签，不要覆盖标签或重复创建。发布后复核[测试版列表](https://api.github.com/repos/zyzmlwxy/FramePeek/releases?per_page=30)、两个下载地址及正式版渠道，确保只新增非 Latest 的 Pre-release。
