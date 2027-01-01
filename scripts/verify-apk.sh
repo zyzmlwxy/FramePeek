@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+apk=${1:?用法：scripts/verify-apk.sh 文件.apk}
+"${ANDROID_HOME:?未配置 Android SDK}/build-tools/37.0.0/apksigner" verify --verbose --print-certs "$apk"
+# Check CRCs, required entries, ABI directories and actual ELF headers.
+node --input-type=module - "$apk" <<'JS'
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+const apk = process.argv[2]
+const unzip = (...args) => execFileSync('unzip', [...args, apk], { encoding: 'utf8' })
+unzip('-tq')
+const entries = unzip('-Z1').trim().split('\n')
+for (const file of ['AndroidManifest.xml', 'classes.dex', 'lib/arm64-v8a/libframepeek_lib.so']) {
+  assert.equal(entries.filter(name => name === file).length, 1, file)
+}
+for (const name of entries.filter(path => path.startsWith('lib/') && path.endsWith('.so'))) {
+  assert.match(name, /^lib\/arm64-v8a\/[^/]+\.so$/)
+  const elf = execFileSync('unzip', ['-p', apk, name], { maxBuffer: 256 * 1024 ** 2 })
+  assert.equal(elf.subarray(0, 6).toString('hex'), '7f454c460201', name)
+  assert.equal(elf.readUInt16LE(18), 183, name)
+  console.log(name, 'ELF64 AArch64')
+}
+JS
+sha256sum "$apk"
