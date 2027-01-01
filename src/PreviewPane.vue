@@ -20,7 +20,6 @@ import { drawScene } from './scene'
 
 const props = defineProps<{
   item: Entry
-  demo: boolean
   initial: boolean
   seconds: number
   hasNext: boolean
@@ -34,12 +33,11 @@ const position = ref(62)
 const frame = ref<number | null>(null)
 const drawing = ref<HTMLCanvasElement>()
 const expanded = ref(false)
-const canShow = computed(() => props.demo && frame.value !== null && type.value !== 'other')
+const canShow = computed(() => frame.value !== null && type.value !== 'other')
 const schedule = computed(() => plan(duration.value, position.value, props.seconds))
 const format = computed(() => title.value.match(/\.([A-Za-z0-9]{1,12})$/)?.[1].toUpperCase() ?? '文件')
 const showWindow = computed(() => duration.value && frame.value !== null)
 const summary = computed(() => {
-  if (!props.demo) return '当前仅提供文件信息，未下载文件内容。'
   return type.value === 'other' ? '暂不支持此文件类型' : '点击下方时间轴，查看对应画面'
 })
 
@@ -49,14 +47,13 @@ function draw() {
 function selectItem() {
   const photo = type.value === 'photo'
   position.value = photo ? (props.item.at ?? 0.5) * 100 : props.initial ? 62 : 0
-  frame.value = props.demo && (props.initial || photo) ? position.value : null
+  frame.value = (props.initial || photo) ? position.value : null
   nextTick(draw)
 }
 watch(() => props.item, selectItem)
 onMounted(selectItem)
 
 function commit() {
-  if (!props.demo) return
   if (frame.value !== position.value) {
     frame.value = position.value
     nextTick(draw)
@@ -149,10 +146,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', closeExpanded))
           <div class="format-tag">{{ format }}</div>
         </template>
         <div v-else class="placeholder">
-          <ScanLine v-if="type === 'video' && demo" :size="42" />
+          <ScanLine v-if="type === 'video'" :size="42" />
           <Info v-else :size="36" />
-          <h3 v-if="!demo" class="path-detail">{{ item.path }}</h3>
-          <h3 v-else>{{ type === 'video' ? '等待选择画面' : title }}</h3>
+          <h3>{{ type === 'video' ? '等待选择画面' : title }}</h3>
           <span>{{ summary }}</span>
         </div>
       </div>
@@ -189,7 +185,6 @@ onBeforeUnmount(() => window.removeEventListener('keydown', closeExpanded))
         <div class="hint">
           <MousePointerClick :size="15" /> {{ showWindow ? '模拟取帧范围' : '点击或拖动时间轴选择位置' }}
           <span v-if="showWindow">{{ timestamp(schedule.start) }} – {{ timestamp(schedule.end) }}</span>
-          <span v-else-if="!demo">仅演示定位</span>
         </div>
       </div>
       <div v-else class="image-details">

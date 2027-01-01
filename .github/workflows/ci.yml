@@ -1,0 +1,138 @@
+name: FramePeek CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  frontend:
+    name: 前端检查与离线 HTML
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/frontend
+        id: app
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+      - run: pnpm portable
+      - run: pnpm test:portable
+      - run: cp portable/index.html "FramePeek-v${{ steps.app.outputs.version }}-offline.html"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: FramePeek-v${{ steps.app.outputs.version }}-offline
+          path: FramePeek-v${{ steps.app.outputs.version }}-offline.html
+          if-no-files-found: error
+          retention-days: 14
+
+  rust:
+    name: Rust 检查与回环测试
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+      - run: sudo bash scripts/install-linux-deps.sh
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          workspaces: src-tauri
+      - run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --lib --tests -- -D warnings
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+
+  windows:
+    name: Windows x64 Release
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/frontend
+        id: app
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          workspaces: src-tauri
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+      - run: pnpm tauri build --ci --no-bundle --target x86_64-pc-windows-msvc -- --locked
+      - name: 校验 x64 PE 并复制独立 EXE
+        shell: pwsh
+        run: |
+          $exe = "src-tauri/target/x86_64-pc-windows-msvc/release/framepeek.exe"
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exe).Path)
+          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          if ([BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or
+              [BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664) {
+            throw '未找到 Windows x64 PE'
+          }
+          Copy-Item $exe "FramePeek-v${{ steps.app.outputs.version }}-windows-x64.exe"
+          Get-FileHash $exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: FramePeek-v${{ steps.app.outputs.version }}-windows-x64
+          path: FramePeek-v${{ steps.app.outputs.version }}-windows-x64.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  android:
+    name: Android ARM64 Debug
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/frontend
+        id: app
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            src-tauri/Cargo.lock
+            scripts/setup-android.sh
+            scripts/env.sh
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: bash scripts/setup-android.sh
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          workspaces: src-tauri
+          env-vars: NDK_HOME
+      - run: pnpm tauri android init --ci --skip-targets-install
+      - run: bash scripts/build-android.sh
+      - name: 校验唯一的调试 APK
+        run: |
+          mapfile -t apks < <(find src-tauri/gen/android/app/build/outputs/apk -name '*-debug.apk' -type f)
+          [[ ${#apks[@]} == 1 ]] || { printf '预期一个 APK，找到 %d 个\n' "${#apks[@]}"; exit 1; }
+          bash scripts/verify-apk.sh "${apks[0]}"
+          cp "${apks[0]}" "FramePeek-v${{ steps.app.outputs.version }}-android-arm64-debug.apk"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: FramePeek-v${{ steps.app.outputs.version }}-android-arm64-debug
+          path: FramePeek-v${{ steps.app.outputs.version }}-android-arm64-debug.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
