@@ -540,7 +540,7 @@ function drop(e: DragEvent) {
       </main>
       <footer :class="{ direct: usingDirect }">
         <ShieldCheck :size="15" />{{ status.lead }}<span class="dot"></span>{{ status.detail
-        }}<span class="push version">FramePeek 0.2.2</span>
+        }}<span class="push version">FramePeek 0.2.3</span>
       </footer>
       <dialog ref="menu" aria-label="选项" @click.self="menu?.close()">
         <div class="dialog-inner">

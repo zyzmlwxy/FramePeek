@@ -40,6 +40,10 @@ const round = computed(() => resolving.value?.dhtRound ?? 0)
 const searching = computed(() => resolving.value?.phase === 'discovering' && round.value > 0)
 const replies = computed(() => resolving.value?.dhtReplies ?? 0)
 const readingHint = computed(() => {
+  const state = resolving.value
+  if (state?.phase === 'metadata' && state.received === 0) {
+    return state.total ? '已握手，等待首个元数据块' : '已握手，等待节点提供元数据大小'
+  }
   if (!searching.value) return step.value.hint
   return round.value === 2
     ? '第 2 轮 · 重新查找分享者'

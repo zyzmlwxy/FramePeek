@@ -27,7 +27,7 @@ const FALLBACK_LIMIT: Duration = Duration::from_secs(15);
 
 fn new_peer_id() -> [u8; 20] {
     let mut id: [u8; 20] = rand::random();
-    id[..8].copy_from_slice(b"-FP0202-");
+    id[..8].copy_from_slice(b"-FP0203-");
     id
 }
 
@@ -224,8 +224,11 @@ pub(crate) async fn resolve_with(
     };
     let report = |n: usize, total: usize| {
         let mut p = status.lock().unwrap();
-        // Avoid dozens of IPC calls per second on a large torrent.
-        if n < total && (p.total == 0 || n >= p.received + 64 * 1024) {
+        // Show the probe and first complete block even on small torrents.
+        // Only the verified result may report completion.
+        let probing = total == 0 && p.phase != "metadata";
+        let first_block = n > 0 && p.received == 0;
+        if probing || (n < total && (p.total == 0 || first_block || n >= p.received + 64 * 1024)) {
             p.phase = "metadata";
             p.received = n;
             p.total = total;
@@ -296,7 +299,7 @@ pub(crate) async fn resolve_with(
                     }
                     let mut p = status.lock().unwrap();
                     p.peers = seen.len();
-                    if p.total == 0 {
+                    if p.phase != "metadata" {
                         p.phase = "connecting";
                         notify(*p);
                     }

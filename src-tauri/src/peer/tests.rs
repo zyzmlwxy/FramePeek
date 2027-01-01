@@ -2,6 +2,7 @@
 use super::*;
 use crate::net::PeerRoute;
 use tokio::net::TcpListener;
+use tokio::time::timeout;
 
 const NO_SIZE: &[u8] = b"d1:md11:ut_metadatai42eee";
 
@@ -30,7 +31,7 @@ async fn exchange(info: &[u8], reply: impl AsyncFnOnce(&mut TcpStream)) -> Resul
         &slots,
         |_, _| {},
     );
-    let ((), result) = timeout(Duration::from_secs(4), async {
+    let ((), result) = timeout(Duration::from_secs(16), async {
         tokio::join!(server, client)
     })
     .await
@@ -192,4 +193,122 @@ async fn bound_control_traffic_across_metadata_responses() {
     })
     .await;
     assert_eq!(result, Err(Failure::InvalidData));
+}
+
+#[tokio::test]
+async fn retry_uses_current_id_for_oldest_missing_block_and_tolerates_one_late_copy() {
+    let info = vec![0x55; 3 * BLOCK + 7];
+    let result = exchange(&info, async |s| {
+        probe(s).await;
+        block(s, &info, 0).await;
+        for i in 1..=3 {
+            expect(s, 42, format!("d8:msg_typei0e5:piecei{i}ee").as_bytes()).await;
+        }
+        block(s, &info, 2).await;
+        send(s, 0, b"d1:md11:ut_metadatai43eee").await;
+        // Blocks 1 and 3 remain outstanding. Only block 1 should be retried.
+        expect(s, 43, b"d8:msg_typei0e5:piecei1ee").await;
+        for i in [1, 1, 3] {
+            block(s, &info, i).await;
+        }
+    })
+    .await;
+    assert_eq!(result.unwrap(), info);
+}
+
+async fn repeated_probe(s: &mut TcpStream, info: &[u8]) {
+    probe(s).await;
+    expect(s, 42, b"d8:msg_typei0e5:piecei0ee").await;
+    block(s, info, 0).await;
+    expect(s, 42, b"d8:msg_typei0e5:piecei1ee").await;
+}
+
+#[tokio::test]
+async fn reject_conflicting_late_reply_to_retried_probe() {
+    let info = vec![0x55; BLOCK + 1];
+    let result = exchange(&info, async |s| {
+        repeated_probe(s, &info).await;
+        let mut conflicting = info.clone();
+        conflicting[BLOCK - 1] ^= 1;
+        block(s, &conflicting, 0).await;
+    })
+    .await;
+    assert_eq!(result, Err(Failure::InvalidData));
+}
+
+#[tokio::test]
+async fn reject_second_late_copy_of_retried_probe() {
+    let info = vec![0x55; BLOCK + 1];
+    let result = exchange(&info, async |s| {
+        repeated_probe(s, &info).await;
+        block(s, &info, 0).await;
+        block(s, &info, 0).await;
+    })
+    .await;
+    assert_eq!(result, Err(Failure::InvalidData));
+}
+
+#[tokio::test]
+async fn reject_duplicate_when_no_retry_was_sent() {
+    let info = vec![0x55; BLOCK + 1];
+    let result = exchange(&info, async |s| {
+        probe(s).await;
+        block(s, &info, 0).await;
+        expect(s, 42, b"d8:msg_typei0e5:piecei1ee").await;
+        block(s, &info, 0).await;
+    })
+    .await;
+    assert_eq!(result, Err(Failure::InvalidData));
+}
+
+#[tokio::test]
+async fn partial_length_or_payload_crossing_retry_timer_is_read_without_resending() {
+    async fn split_frame(split: usize) {
+        let info = b"d6:lengthi1e4:name1:ae";
+        let result = exchange(info, async |s| {
+            probe(s).await;
+            let header = format!("d8:msg_typei1e5:piecei0e10:total_sizei{}ee", info.len());
+            let mut frame = ((2 + header.len() + info.len()) as u32)
+                .to_be_bytes()
+                .to_vec();
+            frame.extend_from_slice(&[20, 1]);
+            frame.extend_from_slice(header.as_bytes());
+            frame.extend_from_slice(info);
+            s.write_all(&frame[..split]).await.unwrap();
+            // Leave a partial frame in flight across the four-second retry timer.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            s.write_all(&frame[split..]).await.unwrap();
+        })
+        .await;
+        assert_eq!(result.unwrap(), info);
+    }
+    tokio::join!(split_frame(2), split_frame(12));
+}
+
+#[tokio::test]
+async fn no_progress_expires_after_one_retry_and_identifies_the_waiting_stage() {
+    // The exchange helper expects EOF after the second request. Control
+    // traffic must not restart the deadline or trigger a third request.
+    let unknown = exchange(b"", async |s| {
+        probe(s).await;
+        expect(s, 42, b"d8:msg_typei0e5:piecei0ee").await;
+        s.write_u32(0).await.unwrap();
+    });
+    let known = exchange(b"", async |s| {
+        send(s, 0, b"d1:md11:ut_metadatai42ee13:metadata_sizei100ee").await;
+        for _ in 0..2 {
+            expect(s, 42, b"d8:msg_typei0e5:piecei0ee").await;
+        }
+    });
+    let stalled = exchange(b"", async |s| {
+        probe(s).await;
+        block(s, &vec![7; BLOCK + 1], 0).await;
+        for _ in 0..2 {
+            expect(s, 42, b"d8:msg_typei0e5:piecei1ee").await;
+        }
+    });
+    let (probe, first, later) = tokio::join!(unknown, known, stalled);
+    assert_eq!(probe, Err(Failure::ProbeTimeout));
+    assert_eq!(first, Err(Failure::FirstBlockTimeout));
+    assert_eq!(later, Err(Failure::TransferStalled));
 }

@@ -7,7 +7,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::Semaphore,
-    time::{timeout, timeout_at, Instant},
+    time::{timeout_at, Instant},
 };
 
 const PROTOCOL: &[u8] = b"\x13BitTorrent protocol";
@@ -18,6 +18,8 @@ const MAX_SIZE: usize = 8 * 1024 * 1024;
 const PIPELINE: usize = 4;
 const MAX_FRAME: usize = 128 * 1024;
 const MAX_OVERHEAD: usize = 256 * 1024;
+const RETRY_AFTER: Duration = Duration::from_secs(4);
+const BLOCK_WAIT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Failure {
@@ -32,7 +34,9 @@ pub(crate) enum Failure {
     NoMetadata,
     InvalidSize,
     Rejected,
-    ReceiveTimeout,
+    ProbeTimeout,
+    FirstBlockTimeout,
+    TransferStalled,
     ReceiveInterrupted,
     InvalidData,
     HashMismatch,
@@ -52,7 +56,9 @@ impl Failure {
             Self::NoMetadata => "节点未提供元数据扩展",
             Self::InvalidSize => "元数据大小异常",
             Self::Rejected => "节点拒绝元数据请求",
-            Self::ReceiveTimeout => "接收元数据超时",
+            Self::ProbeTimeout => "大小未知，等待首块超时",
+            Self::FirstBlockTimeout => "大小已知，等待首块超时",
+            Self::TransferStalled => "已收到部分元数据，后续块超时",
             Self::ReceiveInterrupted => "接收元数据中断",
             Self::InvalidData => "元数据响应无效",
             Self::HashMismatch => "元数据哈希校验失败",
@@ -90,6 +96,7 @@ pub(crate) async fn fetch(
         size: None,
         updates_left: 2,
         wire_budget: MAX_OVERHEAD + BLOCK,
+        retry: Retry::Available,
     };
     timeout_at(deadline, peer.handshake(&hash, &peer_id))
         .await
@@ -106,12 +113,20 @@ pub(crate) async fn fetch(
     Ok(data)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Retry {
+    Available,
+    Sent(usize),
+    DuplicateSeen,
+}
+
 struct Peer {
     socket: TcpStream,
     remote_id: u8,
     size: Option<usize>,
     updates_left: u8,
     wire_budget: usize,
+    retry: Retry,
 }
 
 impl Peer {
@@ -141,7 +156,7 @@ impl Peer {
         self.send(0, b"d1:md11:ut_metadatai1eee")
             .await
             .map_err(|_| Failure::HandshakeInterrupted)?;
-        let response = self.read_extended(0).await?;
+        let response = self.read_extended(0, None).await?;
         self.apply_handshake(&response[2..])
     }
 
@@ -192,13 +207,36 @@ impl Peer {
         self.socket.write_all(&packet).await
     }
 
-    async fn read_extended(&mut self, extension: u8) -> Result<Vec<u8>> {
+    async fn request(&mut self, index: usize) -> Result<()> {
+        let request = format!("d8:msg_typei0e5:piecei{index}ee");
+        self.send(self.remote_id, request.as_bytes())
+            .await
+            .map_err(|_| Failure::ReceiveInterrupted)
+    }
+
+    async fn read_extended(
+        &mut self,
+        extension: u8,
+        retry: Option<(Instant, usize)>,
+    ) -> Result<Vec<u8>> {
         let (interrupted, invalid) = if extension == 0 {
             (Failure::HandshakeInterrupted, Failure::InvalidHandshake)
         } else {
             (Failure::ReceiveInterrupted, Failure::InvalidData)
         };
         for _ in 0..32 {
+            // Only time out the non-consuming peek. Cancelling a partial
+            // read_u32/read_exact to resend would desynchronise the stream.
+            if let (Retry::Available, Some((at, index))) = (self.retry, retry) {
+                match timeout_at(at, self.socket.peek(&mut [0])).await {
+                    Ok(Ok(0)) | Ok(Err(_)) => return Err(interrupted),
+                    Ok(Ok(_)) => {}
+                    Err(_) => {
+                        self.request(index).await?;
+                        self.retry = Retry::Sent(index);
+                    }
+                }
+            }
             let len = self.socket.read_u32().await.map_err(|_| interrupted)? as usize;
             // Allow one outstanding block. Only valid metadata payload bytes
             // are exempt from the cumulative overhead budget across all reads.
@@ -237,20 +275,34 @@ impl Peer {
         let mut data = vec![0; self.size.unwrap_or(0)];
         let mut seen = vec![false; data.len().div_ceil(BLOCK).max(1)];
         let (mut received, mut completed, mut next) = (0, 0, 0);
-        if !data.is_empty() {
-            progress(0, data.len());
-        }
+        // A zero total means the peer has negotiated the extension, but
+        // hasn't told us the size yet.
+        progress(0, data.len());
+        let mut last_progress = Instant::now();
         while completed < seen.len() {
             while next < seen.len().min(completed + PIPELINE) {
-                let request = format!("d8:msg_typei0e5:piecei{next}ee");
-                self.send(self.remote_id, request.as_bytes())
-                    .await
-                    .map_err(|_| Failure::ReceiveInterrupted)?;
+                self.request(next).await?;
                 next += 1;
             }
-            let packet = timeout(Duration::from_secs(8), self.read_extended(OUR_METADATA_ID))
+            // A peer gets one extra request, for the oldest outstanding
+            // block only. Keep the same deadline across control messages.
+            let retry = if self.retry == Retry::Available {
+                let missing = seen[..next]
+                    .iter()
+                    .position(|done| !done)
+                    .ok_or(Failure::InvalidData)?;
+                Some((last_progress + RETRY_AFTER, missing))
+            } else {
+                None
+            };
+            let deadline = retry.map_or(last_progress, |(at, _)| at) + BLOCK_WAIT;
+            let packet = timeout_at(deadline, self.read_extended(OUR_METADATA_ID, retry))
                 .await
-                .map_err(|_| Failure::ReceiveTimeout)??;
+                .map_err(|_| match (completed, self.size) {
+                    (0, None) => Failure::ProbeTimeout,
+                    (0, Some(_)) => Failure::FirstBlockTimeout,
+                    _ => Failure::TransferStalled,
+                })??;
             let (header, block) =
                 bencode::prefix(&packet[2..]).map_err(|_| Failure::InvalidData)?;
             let index = header
@@ -258,7 +310,7 @@ impl Peer {
                 .and_then(Value::int)
                 .and_then(|n| usize::try_from(n).ok())
                 .ok_or(Failure::InvalidData)?;
-            if index >= next || seen[index] {
+            if index >= next {
                 return Err(Failure::InvalidData);
             }
             match header.get(b"msg_type").and_then(Value::int) {
@@ -272,6 +324,15 @@ impl Peer {
             if block.len() != end - start {
                 return Err(Failure::InvalidData);
             }
+            if seen[index] {
+                // One late copy is possible after a retry. Charge it to the
+                // wire budget and never count it as fresh progress.
+                if self.retry != Retry::Sent(index) || block != &data[start..end] {
+                    return Err(Failure::InvalidData);
+                }
+                self.retry = Retry::DuplicateSeen;
+                continue;
+            }
             if data.is_empty() {
                 data.resize(size, 0);
                 seen.resize(size.div_ceil(BLOCK), false);
@@ -282,6 +343,7 @@ impl Peer {
             seen[index] = true;
             received += block.len();
             completed += 1;
+            last_progress = Instant::now();
             progress(received, size);
         }
         Ok(data)

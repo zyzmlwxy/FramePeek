@@ -205,3 +205,55 @@ async fn direct_uses_both_rounds_once_after_all_system_peers_fail() {
     assert_eq!(data.system.count(Failure::HandshakeInterrupted), 2);
     assert_eq!(data.direct.count(Failure::HandshakeInterrupted), 2);
 }
+
+#[tokio::test]
+async fn direct_retries_only_the_missing_metadata_block_on_the_same_socket() {
+    let dht = Dht::new().await;
+    let (listener, link, hash, info) = fixture().await;
+    let seeds = [dht.seed.as_str()];
+    let direct = Mutex::new(false);
+    let client = magnet::resolve_with(
+        link.split('&').next().unwrap(),
+        true,
+        |p| {
+            if p.direct {
+                assert_eq!(p.dht_round, 2);
+                *direct.lock().unwrap() = true;
+            }
+        },
+        || Ok(PeerRoute::System), // The fallback socket also stays on loopback.
+        &seeds,
+    );
+    let remote = async {
+        dht.refer(&[&listener]).await;
+        reject_handshake(&listener).await;
+        dht.refer(&[&listener]).await;
+        let mut socket = handshake(&listener, hash, info.len()).await;
+        assert!(*direct.lock().unwrap());
+        expect_metadata_requests(&mut socket).await;
+
+        // Deliver block 1 first and ignore the initial request for block 0.
+        let size = info.len();
+        for index in [1, 0] {
+            if index == 0 {
+                let idle = std::time::Instant::now();
+                assert_eq!(
+                    frame(&mut socket).await,
+                    b"\x14\x2ad8:msg_typei0e5:piecei0ee"
+                );
+                assert!(idle.elapsed() >= Duration::from_secs(3));
+            }
+            let mut msg =
+                format!("d8:msg_typei1e5:piecei{index}e10:total_sizei{size}ee").into_bytes();
+            msg.extend_from_slice(&info[index * 16384..size.min((index + 1) * 16384)]);
+            reply(&mut socket, 1, &msg).await;
+        }
+        assert_eq!(socket.read(&mut [0; 1]).await.unwrap(), 0);
+    };
+    let (result, ()) = timeout(Duration::from_secs(12), async {
+        tokio::join!(client, remote)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap(), info);
+}

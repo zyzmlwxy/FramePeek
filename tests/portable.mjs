@@ -189,19 +189,25 @@ for (const mobile of [false, true]) {
     await page.getByText('第 2 轮 · 重新查找分享者').waitFor()
     assert.equal(await progress.getAttribute('aria-valuenow'), null)
     assert.match(await page.locator('[aria-current="step"]').innerText(), /搜索节点/)
+    await page.evaluate(() => window.lookup.report(true, { received: 0, total: 0 }))
+    await page.getByText('已握手，等待节点提供元数据大小').waitFor()
+    assert.equal(await progress.getAttribute('aria-valuenow'), null)
+    await page.evaluate(() => window.lookup.report(true, { received: 0, total: 65536 }))
+    await page.getByText('已握手，等待首个元数据块').waitFor()
+    assert.equal(await progress.getAttribute('aria-valuenow'), '0')
     await page.evaluate(() => window.lookup.report(true))
     await page.evaluate(() => window.lookup.reject({
       message: '未能获取有效目录',
       diagnostics: {
         dhtRound: 2, dhtReplies: 17, peers: 4, trackers: 3, trackerReplies: 1,
         system: { 连接被拒绝: 3, 握手超时: 1 },
-        direct: { 元数据校验失败: 2, 握手超时: 2 },
+        direct: { '已收到部分元数据，后续块超时': 2, '大小未知，等待首块超时': 2 },
       },
     }))
     await page.getByRole('alert').filter({ hasText: '未能获取有效目录' }).waitFor()
     assert.deepEqual(await report.locator('dd').allInnerTexts(), ['2 轮', '17 次', '1 / 3', '4 个'])
     assert.match(await report.getByLabel('系统路由').innerText(), /连接被拒绝 3 次\s+握手超时 1 次/)
-    assert.match(await report.getByLabel('直连重试').innerText(), /元数据校验失败 2 次\s+握手超时 2 次/)
+    assert.match(await report.getByLabel('直连重试').innerText(), /已收到部分元数据，后续块超时 2 次\s+大小未知，等待首块超时 2 次/)
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
     assert.deepEqual(await storage(), saved)
 
