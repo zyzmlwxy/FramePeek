@@ -51,7 +51,7 @@ fn no_links_or_invented_files_in_an_unverified_summary() {
     assert_eq!(
         serde_json::to_value(summary).unwrap(),
         json!({
-            "name": "示例合集", "count": 1, "size": 5_000_000_001_u64, "fileType": "folder"
+            "name": "示例合集", "count": 1, "size": 5_000_000_001_u64, "fileType": "folder", "screenshotCount": 0
         })
     );
     let partial = decode(br#"{"count":42,"file_type":"new","size":0,"error":null}"#).unwrap();
@@ -100,17 +100,22 @@ async fn fixture() -> (TcpListener, Url) {
 }
 
 async fn accept(listener: &TcpListener) -> TcpStream {
+    read_request(
+        listener,
+        &format!(
+            "GET /api/v1/link?url=magnet%3A%3Fxt%3Durn%3Abtih%3A{} HTTP/1.1\r\n",
+            "ab".repeat(20)
+        ),
+    )
+    .await
+}
+
+async fn read_request(listener: &TcpListener, expected: &str) -> TcpStream {
     let (socket, _) = listener.accept().await.unwrap();
     let mut reader = BufReader::new(socket);
     let mut buf = String::new();
     reader.read_line(&mut buf).await.unwrap();
-    assert_eq!(
-        buf,
-        format!(
-            "GET /api/v1/link?url=magnet%3A%3Fxt%3Durn%3Abtih%3A{} HTTP/1.1\r\n",
-            "ab".repeat(20)
-        )
-    );
+    assert_eq!(buf, expected);
     loop {
         buf.clear();
         assert_ne!(reader.read_line(&mut buf).await.unwrap(), 0);
@@ -247,4 +252,163 @@ async fn replacing_a_query_cancels_only_the_previous_slot() {
     );
     active.clear(4);
     assert!(current.await.is_err());
+}
+
+#[test]
+fn screenshots_stay_on_the_authorized_image_route() {
+    let forbidden = [
+        "https://whatslink.info.evil.invalid/image",
+        "http://whatslink.info/image",
+        "//whatslink.info/image",
+        "https://whatslink.info@other.invalid/image",
+        "https://user@whatslink.info/image",
+        "https://whatslink.info:8443/image",
+        "https://whatslink.info/api/v1/link",
+        "/image/%2e%2e/api/v1/link",
+        "/image-file",
+        "/image/one#fragment",
+        "/image/\nother",
+        "data:image/png;base64,xxx",
+    ];
+    for raw in forbidden {
+        assert!(screenshots::urls(&json!([{"screenshot":raw}])).is_empty());
+    }
+    let mut items = vec![
+        json!({"screenshot":"https://whatslink.info/image?key=private","time":0}),
+        json!({"screenshot":"/image?key=private"}),
+        json!(null),
+        json!({"screenshot":100}),
+    ];
+    items.extend((0..20).map(|i| json!({"screenshot":format!("/image/{i}")})));
+    let result = decode(&serde_json::to_vec(&json!({"screenshots":items})).unwrap()).unwrap();
+    assert_eq!(result.urls.len(), 12);
+    assert_eq!(result.urls[1].as_str(), "https://whatslink.info/image/0");
+    let public = serde_json::to_value(&result).unwrap();
+    assert_eq!(public["screenshotCount"], 12);
+    assert!(!public.to_string().contains("private"));
+    assert!(!public.to_string().contains("https:"));
+}
+
+#[test]
+fn malformed_or_missing_screenshots_do_not_hide_the_summary() {
+    for items in [
+        json!(null),
+        json!("invalid"),
+        json!({}),
+        json!([{"url":"https://example.invalid/"}]),
+    ] {
+        let result =
+            decode(&serde_json::to_vec(&json!({"name":"ok","screenshots":items})).unwrap())
+                .unwrap();
+        assert_eq!(result.name, "ok");
+        assert_eq!(result.screenshot_count, 0);
+    }
+}
+
+#[tokio::test]
+async fn image_selection_and_cancellation_are_scoped_to_the_current_query() {
+    let active = Active::default();
+    let fixture =
+        br#"{"name":"ok","screenshots":[{"screenshot":"/image/1"},{"screenshot":"/image/2"}]}"#;
+    let summary = active.run(7, async { decode(fixture) }).await.unwrap();
+    assert_eq!(summary.screenshot_count, 2);
+    assert!(summary.urls.is_empty());
+    assert!(active.begin_image(8, 0, 1).is_err());
+    assert!(active.begin_image(7, 2, 1).is_err());
+    let (first, cancel_first) = active.begin_image(7, 0, 1).unwrap();
+    assert_eq!(first.path(), "/image/1");
+    let (second, mut cancel_second) = active.begin_image(7, 1, 2).unwrap();
+    assert_eq!(second.path(), "/image/2");
+    assert!(cancel_first.await.is_err());
+    active.stop_image(7, 1);
+    active.stop_image(6, 2);
+    assert_eq!(
+        cancel_second.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    );
+    active.stop_image(7, 2);
+    assert!(cancel_second.await.is_err());
+    let (_, pending) = active.begin_image(7, 0, 3).unwrap();
+    active.clear(7);
+    assert!(pending.await.is_err());
+    assert!(active.begin_image(7, 0, 4).is_err());
+    active.run(8, async { decode(fixture) }).await.unwrap();
+    let (_, pending) = active.begin_image(8, 0, 5).unwrap();
+    active
+        .run(9, async { decode(br#"{"name":"no previews"}"#) })
+        .await
+        .unwrap();
+    assert!(pending.await.is_err());
+    assert!(active.0.lock().unwrap().is_none());
+    assert!(screenshot(first).await.unwrap_err().contains("本地测试"));
+}
+
+async fn image_exchange(headers: &str, data: &[u8]) -> Result<String> {
+    let (listener, mut url) = fixture().await;
+    url.set_path("/image/example");
+    url.set_query(None);
+    let server = async {
+        let mut socket = read_request(&listener, "GET /image/example HTTP/1.1\r\n").await;
+        socket
+            .write_all(format!("HTTP/1.1 {headers}\r\nConnection: close\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        if !data.is_empty() {
+            // The client may close early when it rejects a size or MIME type.
+            let _ = socket.write_all(data).await;
+        }
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(screenshots::fetch(url), server)
+    })
+    .await
+    .unwrap()
+    .0
+}
+
+#[tokio::test]
+async fn screenshot_headers_and_pixel_limits_are_checked_before_display() {
+    use data_encoding::BASE64;
+    // Synthetic 2 × 1 PNG.
+    let png="iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAD0lEQVR4AWJiYGD4D8IAAAAA//9QayJMAAAABklEQVQDAAYVAgHM1Qc9AAAAAElFTkSuQmCC";
+    let mut bytes = BASE64.decode(png.as_bytes()).unwrap();
+    let headers = "200 OK\r\nContent-Type: image/png";
+    assert_eq!(
+        image_exchange(headers, &bytes).await.unwrap(),
+        format!("data:image/png;base64,{png}")
+    );
+    for invalid in [
+        "200 OK",
+        "200 OK\r\nContent-Type: image/jpeg",
+        "200 OK\r\nContent-Type: image/svg+xml",
+        "302 Found\r\nLocation: /image/other",
+        "404 Not Found",
+        "429 Too Many Requests",
+    ] {
+        assert!(image_exchange(invalid, &bytes).await.is_err());
+    }
+    assert!(image_exchange(headers, b"<html>not a PNG</html>")
+        .await
+        .is_err());
+    for (width, height) in [(0u32, 10u32), (4097, 1), (3072, 3072)] {
+        bytes[16..20].copy_from_slice(&width.to_be_bytes());
+        bytes[20..24].copy_from_slice(&height.to_be_bytes());
+        assert!(image_exchange(headers, &bytes)
+            .await
+            .unwrap_err()
+            .contains("尺寸"));
+    }
+}
+
+#[tokio::test]
+async fn screenshot_limit_applies_to_both_declared_and_streamed_sizes() {
+    let headers = "200 OK\r\nContent-Type: image/webp";
+    let size = 2 * 1024 * 1024 + 1;
+    let declared = format!("{headers}\r\nContent-Length: {size}");
+    for err in [
+        image_exchange(&declared, &[]).await,
+        image_exchange(headers, &vec![0; size]).await,
+    ] {
+        assert!(err.unwrap_err().contains("2 MiB"));
+    }
 }

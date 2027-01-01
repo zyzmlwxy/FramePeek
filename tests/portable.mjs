@@ -63,8 +63,13 @@ function mockNative() {
           window.lookup = { finish, reject }
         })
       }
+      if (command === 'load_screenshot') {
+        return new Promise((finish, reject) => {
+          window.shot = { finish, reject }
+        })
+      }
       // Keep the pending promise so a test can deliver a late response after cancellation.
-      if (command === 'cancel_magnet') return Promise.resolve()
+      if (command === 'cancel_magnet' || command === 'cancel_screenshot') return Promise.resolve()
       throw new Error('意外的客户端命令 ' + command)
     },
   }
@@ -73,12 +78,40 @@ function mockNative() {
 const button = (page, name) => page.getByRole('button', { name, exact: true })
 const input = (page) => page.getByLabel('磁力链接', { exact: true })
 const panel = (page) => page.getByLabel('在线解析', { exact: true })
+const gallery = (page) => page.getByLabel('截图预览', { exact: true })
 const calls = (page) => page.evaluate(() => window.calls)
 const storage = (page) => page.evaluate(() => [Object.entries(localStorage), Object.entries(sessionStorage)])
 
 async function submit(page, value = magnet) {
   await input(page).fill(value)
   await button(page, '查询').click()
+}
+
+async function showSummary(page, screenshotCount = 3) {
+  await submit(page)
+  await page.evaluate((count) => window.lookup.finish({
+    name: '合成测试视频', size: 1048576, count: 1, fileType: 'video', screenshotCount: count,
+  }), screenshotCount)
+  await gallery(page).waitFor()
+  return (await calls(page)).findLast((call) => call.command === 'lookup_online').id
+}
+
+// Use two distinct, decodable PNGs so a late reply cannot pass as the current image.
+const png = (page, color) => page.evaluate((color) => {
+  const canvas = document.createElement('canvas')
+  canvas.width = 16
+  canvas.height = 9
+  const ctx = canvas.getContext('2d')
+  ctx.fillStyle = color
+  ctx.fillRect(0, 0, canvas.width, canvas.height)
+  return canvas.toDataURL()
+}, color)
+
+async function checkImage(container, name, src) {
+  const image = container.getByRole('img', { name, exact: true })
+  await image.waitFor()
+  await image.evaluate((el) => el.decode())
+  assert.equal(await image.getAttribute('src'), src)
 }
 
 async function checkNoFileImport(page) {
@@ -108,6 +141,7 @@ for (const [device, viewport] of [['桌面', desktop], ['手机', phone]]) {
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
     assert.equal(await input(page).count(), 0)
     assert.equal(await button(page, '查询').count(), 0)
+    assert.equal(await gallery(page).count(), 0)
     await checkNoFileImport(page)
     await button(page, '50%').click()
     assert.equal(await page.locator('.timecode').innerText(), '00:05:00')
@@ -150,7 +184,7 @@ for (const [device, viewport] of [['桌面', desktop], ['手机', phone]]) {
     const name = '<img src="https://example.invalid/image">' + 'x'.repeat(90)
     await page.evaluate((name) => window.lookup.finish({
       name, size: 1073741824, count: 1, fileType: 'folder',
-      screenshots: [{ screenshot: 'https://example.invalid/ignored' }],
+      screenshotCount: 0, screenshots: [{ screenshot: 'https://example.invalid/ignored' }],
     }), name)
     const result = panel(page)
     await result.getByRole('heading', { name: '在线摘要' }).waitFor()
@@ -158,6 +192,8 @@ for (const [device, viewport] of [['桌面', desktop], ['手机', phone]]) {
     assert.match(await result.innerText(), /未经校验/)
     assert.ok((await result.textContent()).includes(name))
     assert.deepEqual(await result.locator('dd').allInnerTexts(), ['1 GB', '1 个', '文件夹'])
+    assert.match(await result.innerText(), /暂无可用截图/)
+    assert.equal(await gallery(page).count(), 0)
     assert.equal(await result.locator('img, video, canvas, iframe, a').count(), 0)
     assert.equal(await page.getByLabel('文件列表').count(), 0)
     assert.equal(await page.getByRole('button', { name: /种子|torrent|BT 获取目录/ }).count(), 0)
@@ -170,7 +206,133 @@ for (const [device, viewport] of [['桌面', desktop], ['手机', phone]]) {
     assert.deepEqual(await storage(page), saved)
     assert.equal((await calls(page)).length, 1)
   })
+
+  test(`截图按需加载，支持放大和收起，清除后不留存（${device}）`, async (t) => {
+    const page = await openPage(t, viewport, mockNative)
+    const saved = await storage(page)
+    const queryId = await showSummary(page)
+    const preview = gallery(page)
+    assert.equal(await preview.getByRole('button', { name: /^截图 \d+$/ }).count(), 3)
+    assert.doesNotMatch(await preview.innerText(), /\d+:\d+:\d+/)
+    assert.equal(await preview.locator('img').count(), 0)
+    assert.deepEqual(await calls(page), [{ command: 'lookup_online', hash, id: queryId }])
+
+    const data = await png(page, 'teal')
+    await button(page, '截图 1').click()
+    const request = (await calls(page)).at(-1)
+    assert.ok(Number.isInteger(request.id))
+    assert.deepEqual(request, { command: 'load_screenshot', queryId, index: 0, id: request.id })
+    await page.evaluate((src) => window.shot.finish(src), data)
+    await checkImage(preview, '截图 1', data)
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+
+    await button(page, '放大截图').click()
+    const viewer = page.getByRole('dialog', { name: '查看大图' })
+    await checkImage(viewer, '截图 1', data)
+    assert.ok(await viewer.evaluate((el) => el.scrollWidth <= el.clientWidth))
+    if (viewport === phone) await button(page, '关闭大图').click()
+    else await page.keyboard.press('Escape')
+    await viewer.waitFor({ state: 'hidden' })
+    await button(page, '收起截图').click()
+    await preview.locator('img').waitFor({ state: 'hidden' })
+    await button(page, '截图 1').click()
+    await checkImage(preview, '截图 1', data)
+    assert.equal((await calls(page)).length, 2)
+    assert.deepEqual(await storage(page), saved)
+
+    await button(page, '清除结果').click()
+    assert.equal(await preview.count(), 0)
+    assert.equal((await page.content()).includes(data), false)
+    assert.deepEqual((await calls(page)).at(-1), { command: 'cancel_magnet', id: queryId })
+    assert.deepEqual(await storage(page), saved)
+    await showSummary(page)
+    await button(page, '截图 1').click()
+    assert.equal((await calls(page)).at(-1).command, 'load_screenshot')
+    assert.equal(await preview.locator('img').count(), 0)
+  })
 }
+
+test('只保留最近查看的三张截图，重新访问会更新缓存顺序', async (t) => {
+  const page = await openPage(t, phone, mockNative)
+  await showSummary(page, 12)
+  const preview = gallery(page)
+  const data = await png(page, 'navy')
+  for (const [n, cached] of [[1, false], [2, false], [3, false], [1, true], [12, false], [1, true], [2, false]]) {
+    const before = (await calls(page)).length
+    await button(page, '截图 ' + n).click()
+    assert.equal((await calls(page)).length, before + (cached ? 0 : 1))
+    if (!cached) await page.evaluate((src) => window.shot.finish(src), data)
+    await checkImage(preview, '截图 ' + n, data)
+  }
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+})
+
+test('切换和取消截图请求时忽略旧结果，失败后仅手动重试', async (t) => {
+  const page = await openPage(t, phone, mockNative)
+  const queryId = await showSummary(page)
+  const preview = gallery(page)
+  const first = await png(page, 'orange')
+  const second = await png(page, 'teal')
+  await button(page, '截图 1').click()
+  await page.evaluate(() => { window.finishFirst = window.shot.finish })
+  await button(page, '截图 2').click()
+  await page.evaluate((src) => window.shot.finish(src), second)
+  await checkImage(preview, '截图 2', second)
+  await page.evaluate((src) => window.finishFirst(src), first)
+  await checkImage(preview, '截图 2', second)
+
+  await button(page, '截图 3').click()
+  await button(page, '取消加载').click()
+  await page.evaluate((src) => window.shot.finish(src), first)
+  assert.equal(await preview.locator('img').count(), 0)
+  await button(page, '截图 3').click()
+  await page.evaluate(() => window.shot.reject('获取失败'))
+  await preview.getByRole('alert').waitFor()
+  assert.equal((await calls(page)).length, 7)
+  await button(page, '重试加载').click()
+  await page.evaluate((src) => window.shot.finish(src), first)
+  await checkImage(preview, '截图 3', first)
+
+  const history = (await calls(page)).slice(1)
+  const ids = history.filter((call) => call.command === 'load_screenshot').map((call) => call.id)
+  assert.equal(new Set(ids).size, 5)
+  const load = (id, index) => ({ command: 'load_screenshot', queryId, index, id })
+  const cancel = (id) => ({ command: 'cancel_screenshot', queryId, id })
+  assert.deepEqual(history, [
+    load(ids[0], 0), cancel(ids[0]), load(ids[1], 1), load(ids[2], 2),
+    cancel(ids[2]), load(ids[3], 2), load(ids[4], 2),
+  ])
+})
+
+test('拒绝外部图片地址、SVG 和损坏的 PNG，截图异常不影响摘要', async (t) => {
+  const page = await openPage(t, phone, mockNative)
+  await showSummary(page)
+  const preview = gallery(page)
+  const invalid = ['https://example.invalid/image.png', 'data:image/svg+xml;base64,PHN2Zy8+', 'data:image/png;base64,YWJj']
+  for (const [index, src] of invalid.entries()) {
+    await button(page, index ? '重试加载' : '截图 1').click()
+    await page.evaluate((src) => window.shot.finish(src), src)
+    await preview.getByRole('alert').waitFor()
+    assert.equal(await preview.locator('img, iframe, a').count(), 0)
+    assert.match(await panel(page).innerText(), /合成测试视频/)
+  }
+})
+
+test('新查询使上次截图失效，异常数量不生成截图入口', async (t) => {
+  const page = await openPage(t, desktop, mockNative)
+  const previous = await showSummary(page)
+  await button(page, '截图 1').click()
+  await submit(page)
+  await page.evaluate(() => window.lookup.finish({
+    name: '下一个摘要', size: 1, count: 1, fileType: 'image', screenshotCount: 13,
+  }))
+  await panel(page).getByText('下一个摘要').waitFor()
+  await page.evaluate((src) => window.shot.finish(src), await png(page, 'orange'))
+  assert.equal(await gallery(page).count(), 0)
+  assert.equal(await panel(page).locator('img').count(), 0)
+  assert.match(await panel(page).innerText(), /暂无可用截图/)
+  assert.ok((await calls(page)).some((call) => call.command === 'cancel_magnet' && call.id === previous))
+})
 
 test('阻止外部网址和纯 v2 链接进入查询命令', async (t) => {
   const page = await openPage(t, phone, mockNative)

@@ -1,4 +1,6 @@
 //! Whatslink provides an unverified summary, never trusted torrent metadata.
+mod screenshots;
+
 use data_encoding::{BASE32, HEXLOWER, HEXLOWER_PERMISSIVE};
 use reqwest::{redirect, retry, Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
@@ -10,7 +12,7 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 const INVALID: &str = "在线服务返回的摘要格式异常。";
 const EMPTY: &str = "在线服务暂未提供这条链接的摘要。";
 const TOO_LARGE: &str = "在线摘要超过 128 KiB，已停止接收。";
-type Result<T> = std::result::Result<T, &'static str>;
+pub(crate) type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Deserialize)]
 struct Reply {
@@ -19,6 +21,8 @@ struct Reply {
     count: Option<u64>,
     size: Option<u64>,
     error: Option<serde_json::Value>,
+    #[serde(default)]
+    screenshots: serde_json::Value,
 }
 
 #[derive(Debug, Serialize)]
@@ -28,6 +32,9 @@ pub(crate) struct Summary {
     size: Option<u64>,
     count: Option<u64>,
     file_type: String,
+    screenshot_count: usize,
+    #[serde(skip)]
+    pub(crate) urls: Vec<Url>,
 }
 
 fn decode(bytes: &[u8]) -> Result<Summary> {
@@ -54,7 +61,8 @@ fn decode(bytes: &[u8]) -> Result<Summary> {
     // The service uses zeros and an empty name for unknown resources.
     let size = reply.size.filter(|&n| n > 0);
     let count = reply.count.filter(|&n| n > 0);
-    if name.is_empty() && size.is_none() && count.is_none() {
+    let urls = screenshots::urls(&reply.screenshots);
+    if name.is_empty() && size.is_none() && count.is_none() && urls.is_empty() {
         return Err(EMPTY);
     }
     let file_type = reply
@@ -71,6 +79,8 @@ fn decode(bytes: &[u8]) -> Result<Summary> {
         size,
         count,
         file_type,
+        screenshot_count: urls.len(),
+        urls,
     })
 }
 
@@ -114,7 +124,7 @@ fn client() -> reqwest::ClientBuilder {
         .user_agent(concat!("FramePeek/", env!("CARGO_PKG_VERSION")))
 }
 
-async fn request(url: Url) -> Result<Summary> {
+async fn get(url: Url, accept: &str) -> Result<reqwest::Response> {
     let builder = client();
     #[cfg(test)]
     let builder = {
@@ -123,13 +133,27 @@ async fn request(url: Url) -> Result<Summary> {
         builder.no_proxy().https_only(false)
     };
     let client = builder.build().map_err(transport_error)?;
-    let mut response = client
+    client
         .get(url)
-        .header("Accept", "application/json")
+        .header("Accept", accept)
         .header("Cache-Control", "no-store")
         .send()
         .await
-        .map_err(transport_error)?;
+        .map_err(transport_error)
+}
+
+fn content_type(response: &reqwest::Response) -> &str {
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .unwrap_or_default()
+        .trim()
+}
+
+async fn request(url: Url) -> Result<Summary> {
+    let response = get(url, "application/json").await?;
     match response.status() {
         StatusCode::OK => {}
         StatusCode::NOT_FOUND | StatusCode::NO_CONTENT => return Err(EMPTY),
@@ -138,26 +162,35 @@ async fn request(url: Url) -> Result<Summary> {
         _ => return Err("在线服务暂不可用，请稍后重试。"),
     }
     // Reject interstitials, login pages and other non-JSON responses.
-    let is_json = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"));
-    if !is_json {
+    if !content_type(&response).eq_ignore_ascii_case("application/json") {
         return Err(INVALID);
     }
-    if response.content_length().is_some_and(|n| n > LIMIT as u64) {
-        return Err(TOO_LARGE);
+    decode(&bounded_body(response, LIMIT, TOO_LARGE).await?)
+}
+
+async fn bounded_body(
+    mut response: reqwest::Response,
+    limit: usize,
+    too_large: &'static str,
+) -> Result<Vec<u8>> {
+    if response.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(too_large);
     }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
-        if body.len() + chunk.len() > LIMIT {
-            return Err(TOO_LARGE);
+        if body.len() + chunk.len() > limit {
+            return Err(too_large);
         }
         body.extend_from_slice(&chunk);
     }
-    decode(&body)
+    Ok(body)
+}
+
+pub(crate) async fn screenshot(url: Url) -> Result<String> {
+    if cfg!(any(test, feature = "local-fixtures")) {
+        return Err("本地测试模式不访问在线截图。");
+    }
+    screenshots::fetch(url).await
 }
 
 #[cfg(test)]

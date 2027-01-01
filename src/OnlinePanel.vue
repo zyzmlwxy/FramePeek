@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import { Cloud, Info, RotateCcw, X } from '@lucide/vue'
 import type { OnlineLookup } from './magnet'
 import { bytes } from './media'
+import OnlineScreenshots from './OnlineScreenshots.vue'
 
 const props = defineProps<{ state: OnlineLookup }>()
 const emit = defineEmits<{ cancel: []; retry: []; clear: [] }>()
@@ -26,7 +27,7 @@ const summary = computed(() => props.state.status === 'summary' ? props.state.su
 </script>
 
 <template>
-  <section class="panel magnet-panel" aria-label="在线解析">
+  <section class="panel magnet-panel" :class="{ 'with-shots': summary?.screenshotCount }" aria-label="在线解析">
     <header class="magnet-intro">
       <span class="magnet-symbol" :class="state.status"><Cloud :size="22" /></span>
       <div class="magnet-heading">
@@ -60,8 +61,14 @@ const summary = computed(() => props.state.status === 'summary' ? props.state.su
           </div>
         </dl>
         <p class="metric-note">
-          <Info :size="14" />仅显示服务返回的摘要，未经校验，不含完整文件目录。
+          <Info :size="14" />摘要未经校验，不含完整文件目录。{{ summary.screenshotCount ? '' : '暂无可用截图。' }}
         </p>
+        <OnlineScreenshots
+          v-if="state.status === 'summary' && summary.screenshotCount"
+          :key="state.id"
+          :query-id="state.id"
+          :count="summary.screenshotCount"
+        />
       </template>
       <p v-else-if="state.status === 'failed'" class="magnet-result failed" role="alert">
         {{ state.message }}
@@ -90,6 +97,22 @@ const summary = computed(() => props.state.status === 'summary' ? props.state.su
 }
 .online-stats {
   grid-template-columns: 1.2fr 1fr 1fr;
+}
+@media (min-width: 960px) {
+  .with-shots {
+    display: grid;
+    grid-template-columns: minmax(308px, 34%) minmax(0, 1fr);
+    grid-template-rows: auto auto auto auto 1fr;
+    align-items: start;
+    column-gap: 24px;
+    padding: 24px;
+  }
+  .with-shots .online-stats {
+    gap: 6px;
+  }
+  .with-shots .online-stats div {
+    padding: 9px;
+  }
 }
 @media (max-width: 480px) {
   .online-name {

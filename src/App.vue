@@ -99,7 +99,10 @@ function toggleFolder(path: string) {
 function invalidate() {
   epoch++
   const state = lookup.value
-  if (state?.status === 'resolving') void cancelMagnet(state.id).catch(() => {})
+  // Release any screenshot URLs and pending image request along with the query.
+  if (state?.status === 'resolving' || (state?.status === 'summary' && state.summary.screenshotCount)) {
+    void cancelMagnet(state.id).catch(() => {})
+  }
   return epoch
 }
 function clearLink() {
@@ -144,7 +147,7 @@ async function startLookup(hash: string) {
   lookup.value = { status: 'resolving', id, hash }
   try {
     const summary = await lookupOnline(hash, id)
-    if (id === epoch) lookup.value = { status: 'summary', summary }
+    if (id === epoch) lookup.value = { status: 'summary', id, summary }
   } catch (e) {
     if (id !== epoch) return
     const message = typeof e === 'string' && e ? e : '在线查询失败，请稍后重试。'
@@ -340,8 +343,8 @@ function retryLookup() {
       </main>
       <footer>
         <ShieldCheck :size="15" />{{ lookup ? '在线查询' : '内置示例' }}<span class="dot"></span>
-        {{ lookup ? '不下载文件' : '离线演示' }}
-        <span class="push version">FramePeek 0.2.7</span>
+        {{ lookup ? '不下载原文件' : '离线演示' }}
+        <span class="push version">FramePeek 0.2.8</span>
       </footer>
       <dialog ref="menu" aria-label="选项" @click.self="menu?.close()">
         <div class="dialog-inner">
@@ -367,8 +370,10 @@ function retryLookup() {
             <template v-if="native">
               <h3>查询资源摘要</h3>
               <p>粘贴 v1 或混合磁力链接，点击「查询」。whatslink.info 可提供名称、总大小、文件数和类型。结果未经校验，不含完整目录。</p>
+              <h3>查看在线截图</h3>
+              <p>如果服务提供截图，点击编号即可查看，再点图片放大。最多列出 12 张，每张限 2 MiB。只能查看现有截图，无法指定视频时间取帧。</p>
               <h3>隐私</h3>
-              <p>查询和重试仅通过 HTTPS 发送资源标识，服务可见你的 IP，可能保留查询记录。取消只会停止等待。应用不保存查询历史，不打开返回的链接或截图。</p>
+              <p>查询和重试仅通过 HTTPS 发送资源标识，选择截图后才向 whatslink.info 请求该图片。服务可见你的 IP，可能保留请求记录。取消只能停止等待。清除结果时会丢弃内存中的截图。应用不保存查询历史。</p>
             </template>
             <h3>体验示例</h3>
             <p v-if="!native">离线版仅提供内置示例。请使用 Windows 或 Android 客户端查询资源摘要。</p>
