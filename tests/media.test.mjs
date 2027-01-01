@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { inspectMagnet, plan, rows, sample, timestamp } from '../src/media.ts'
+import { magnetHash, plan, rows, sample, timestamp } from '../src/media.ts'
 
 test('seek windows use duration and are clamped at both ends', () => {
   assert.deepEqual(plan(600, 62, 5), { target: 372, start: 367, end: 377 })
@@ -9,24 +9,36 @@ test('seek windows use duration and are clamped at both ends', () => {
   assert.equal(timestamp(367), '00:06:07')
 })
 
-test('inspect only the magnet display name and hash, never return trackers', () => {
-  const hash = 'ab'.repeat(20)
-  assert.deepEqual(inspectMagnet('magnet:?xt=urn:btih:' + hash + '&dn=山湖&tr=private'), {
-    name: '山湖',
-    hash,
-  })
-  assert.throws(() => inspectMagnet('magnet:?xt=urn:btih:short'))
-  assert.throws(() => inspectMagnet('https://example.org/'))
+const hash = 'ab'.repeat(20)
+const prefix = 'magnet:?xt=urn:btih:'
+
+test('查询只提取 v1 标识，丢弃名称、Tracker、凭据和指定节点', () => {
+  const link = prefix + hash + '&dn=山湖&tr=https%3A%2F%2Ftracker.invalid%2Fprivate&x.pe=127.0.0.1:1234'
+  assert.equal(magnetHash(link), hash)
+  assert.equal(magnetHash('  ' + link + '  '), hash)
+  assert.equal(magnetHash('MAGNET:?xt=URN:BTIH:' + 'A'.repeat(32)), 'A'.repeat(32))
 })
 
-test('prefer v1 identifiers in hybrid links and keep v2-only links identifiable', () => {
-  const hash = 'ab'.repeat(20)
-  const v2 = '1220' + 'c'.repeat(64)
-  const link = 'magnet:?xt=urn:btmh:' + v2
-  assert.equal(inspectMagnet(link).hash, v2)
-  assert.equal(inspectMagnet(link + '&xt=urn%3Abtih%3A' + hash).hash, hash)
-  assert.equal(inspectMagnet('MAGNET:?xt=urn:btih:' + 'A'.repeat(32)).hash, 'A'.repeat(32))
-  assert.throws(() => inspectMagnet(link + '&dn=' + '山'.repeat(6000)))
+test('混合链接仅取首个有效 v1 标识，纯 v2 不提交', () => {
+  const link = 'magnet:?xt=urn:btmh:1220' + 'c'.repeat(64)
+  assert.throws(() => magnetHash(link))
+  assert.equal(magnetHash(link + '&xt=urn%3Abtih%3A' + hash + '&xt=urn:btih:' + '7'.repeat(32)), hash)
+})
+
+test('不接受外部 URL、参数注入或无效的标识', () => {
+  for (const text of [
+    '', hash, 'https://example.invalid/?xt=urn:btih:' + hash,
+    prefix + 'short', prefix + 'g'.repeat(40), prefix + '8'.repeat(32),
+    prefix + hash + '%26tr%3Dextra', 'magnet:?dn=xt%3Durn:btih:' + hash,
+  ]) {
+    assert.throws(() => magnetHash(text))
+  }
+})
+
+test('输入长度限制按 UTF-8 字节计算', () => {
+  const link = prefix + hash + '&dn='
+  assert.equal(magnetHash(link.padEnd(16384, 'a')), hash)
+  assert.throws(() => magnetHash(link + '山'.repeat(6000)))
 })
 
 test('collapse folders and filter sample by name or type', () => {

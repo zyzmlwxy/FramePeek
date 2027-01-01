@@ -38,18 +38,18 @@ export function plan(duration: number, percent: number, radius: number) {
   return { target, start: Math.max(0, target - radius), end: Math.min(duration, target + radius) }
 }
 
-// Purely local summary for display. Mirror the native resolver's v1 preference.
-export function inspectMagnet(raw: string) {
+// Extract only the public identifier required by the service. No URL from
+// this input is used as a destination or forwarded to the native host.
+export function magnetHash(raw: string): string {
   const value = raw.trim()
   if (!/^magnet:\?/i.test(value) || new TextEncoder().encode(value).length > 16384)
     throw new Error('请输入有效的 magnet:? 链接，长度不超过 16 KiB')
-  const query = new URL(value).searchParams
-  const ids = query.getAll('xt')
-  const xt =
-    ids.find((id) => /^urn:btih:([0-9a-f]{40}|[a-z2-7]{32})$/i.test(id)) ??
-    ids.find((id) => /^urn:btmh:1220[0-9a-f]{64}$/i.test(id))
-  if (!xt) throw new Error('未找到有效的 BT 资源标识，请检查链接是否完整')
-  return { name: query.get('dn')?.trim().slice(0, 180) || '未命名磁力链接', hash: xt.split(':')[2] }
+  const ids = new URL(value).searchParams.getAll('xt')
+  for (const id of ids) {
+    const match = /^urn:btih:([0-9a-f]{40}|[a-z2-7]{32})$/i.exec(id)
+    if (match) return match[1]
+  }
+  throw new Error('未找到有效的资源标识，请使用 v1 或混合磁力链接')
 }
 
 type Folder = { name: string; children: Map<string, Folder>; entries: Entry[] }
