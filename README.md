@@ -4,6 +4,16 @@
 
 ![通过本地测试节点读取的磁力目录和分类统计](docs/directory.png)
 
+## 获取试用版
+
+登录 GitHub 后打开 [FramePeek CI](https://github.com/zyzmlwxy/FramePeek/actions/workflows/ci.yml)，选择对应提交的成功运行，在页面底部的 **Artifacts** 下载并解压。请核对分支和提交，只运行可信来源的构建。产物保留 14 天，不会自动发布 Release。
+
+| 产物 | 使用方式 |
+| --- | --- |
+| `FramePeek-v0.2.0-windows-x64.exe` | 在 Windows 10/11 x64 直接运行，系统需要 [WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/) |
+| `FramePeek-v0.2.0-android-arm64-debug.apk` | 仅供 ARM64 设备调试，使用临时调试签名，跨次构建可能无法覆盖安装 |
+| `FramePeek-v0.2.0-offline.html` | 单独保存并用浏览器打开，可查看本地种子和体验内置示例 |
+
 ## 查看文件目录
 
 1. 在客户端粘贴 `magnet:?` 链接，点击「解析链接」。也可以点击「打开种子」或拖入本地种子文件。
@@ -28,7 +38,7 @@
 - 选项只对一次提交有效，重试需重新勾选。程序从有 IPv4 默认路由的物理 Wi-Fi 和以太网卡中选择路由成本最低的一张，只绑定此次连接 BT 节点的 TCP 套接字。无法直连时不会自动改用其他出口。程序不改系统路由或代理配置。
 - DNS、DHT 和 Tracker 仍走系统路由。如果连节点都找不到，直连选项可能无效。Android 继续使用系统路由。
 
-**验证范围**  Windows 客户端使用 [Arch Linux 官方磁力链接](https://archlinux.org/download/) 进行了公网测试。在测试网络中，TUN 代理路径上的 BT 握手失败。保留 TUN 开启并勾选「仅本次直连」后，客户端通过 DHT 找到节点，成功校验并展示了 ISO 文件目录，没有请求 ISO 分片。不同资源和网络的结果可能不同。
+**历史验证范围**  Windows 客户端使用 [Arch Linux 官方磁力链接](https://archlinux.org/download/) 进行了公网测试。在测试网络中，TUN 代理路径上的 BT 握手失败。保留 TUN 开启并勾选「仅本次直连」后，客户端通过 DHT 找到节点，成功校验并展示了 ISO 文件目录，没有请求 ISO 分片。不同资源和网络的结果可能不同。
 
 本地 Tracker 和 WebTorrent 协议节点测试覆盖了目录读取、取消、重试和请求类型检查。Android ARM64 调试包已完成构建和签名检查，尚未在真机验证。
 
@@ -61,47 +71,16 @@
 - 本地种子不联网。支持 v1、混合种子和基本的 v2 文件树，上限 8 MiB。文件名按 UTF-8 解码，无法安全显示的路径可能会被跳过。能列出目录并不保证资源可下载。
 - 应用只保存主题和模拟取帧范围。链接和目录不写入历史。取消或失败后，链接仅在内存中保留以供重试。
 
-## 运行与构建
+## 从源码运行
 
-前端使用 Vue 3、TypeScript 和 Vite。Windows 与 Android 共用 Rust 和 Tauri 2 入口。准备 Node.js 24、pnpm 11 及目标平台的 [Tauri 工具链](https://v2.tauri.app/start/prerequisites/)。
+只体验网页时，使用 Node.js 24 和 pnpm 11.25.0，在仓库根目录执行以下命令。开发服务器默认使用端口 1420。构建可单独复制的 HTML 请运行 `pnpm portable`。
 
 ```sh
 pnpm install --frozen-lockfile
-pnpm test
-pnpm build
-cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
-pnpm tauri dev
+pnpm dev
 ```
 
-| 目标 | 命令 | 输出 |
-| --- | --- | --- |
-| 单文件离线界面 | `pnpm portable` | `portable/index.html` |
-| Windows 开发 | `pnpm tauri dev` | 本机窗口 |
-| Windows 可执行文件 | `pnpm tauri build --no-bundle` | `src-tauri/target/release/framepeek.exe` |
+Windows 和 Android 共用 Rust、Tauri 2 与 Vue 3 前端。云端开发从 [开发指南](docs/DEVELOPMENT.md) 开始，按 [测试指南](docs/TESTING.md) 使用合成数据和回环网络验证改动。
 
-Rust 单元测试使用本地回环网络，覆盖节点发现、元数据分块、取消和哈希不符等情况。需要在客户端联调本地节点时可运行 `pnpm tauri dev --features local-fixtures`。该特性会关闭公网查询并仅允许回环地址，发布构建请保持默认配置。
-
-在有线或 Wi-Fi 已连接的 Windows 上，可运行 `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- --include-ignored` 同时验证网卡绑定。该检查不连接公网节点。
-
-Windows 运行时需要 Microsoft Edge WebView2。设置过 `CARGO_TARGET_DIR` 时，程序在相应目录的 `release` 下。
-
-### Android ARM64
-
-设置 `JAVA_HOME`、`ANDROID_HOME` 和 `NDK_HOME`。本版在 Windows 上使用 JDK 21、Android SDK Platform 36 和 37、Build Tools 36 和 37、NDK r29 构建。首次生成 Android 工程后，只需重复最后一步构建。
-
-```sh
-rustup target add aarch64-linux-android
-pnpm tauri android init --ci --skip-targets-install
-pnpm tauri android build --debug --apk --target aarch64
-```
-
-生成的调试包位于 `src-tauri/gen/android/app/build/outputs/apk/`。原生工程由锁定版本的 Tauri CLI 生成，不提交构建缓存、签名密钥或本机路径。
-
-**Windows 中文路径提示**  如果 NDK 链接时报 `cannot find version script` 且路径出现乱码，建议把仓库和编译缓存放在纯英文路径。也可以在当前 PowerShell 窗口把 `$env:CARGO_TARGET_DIR` 设置为独立的英文路径，再运行构建命令。这个设置不会改变源文件位置。
-
-## 下一步
-
-1. 接入图片按需读取与缩略图缓存。
-2. 用有时间码的测试视频验证按时长定位、分段取帧、取消请求和流量上限。
-
-前端组件许可见 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)。
+- [架构与模块职责](docs/ARCHITECTURE.md) · [后续计划](docs/ROADMAP.md) · [变更记录](CHANGELOG.md)
+- [开发约定](AGENTS.md) · [前端第三方组件许可](THIRD_PARTY_NOTICES.txt)
