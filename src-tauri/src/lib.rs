@@ -1,16 +1,6 @@
-mod bencode;
-#[cfg(windows)]
-mod direct;
-mod discovery;
-mod magnet;
-mod net;
-mod peer;
-#[cfg(test)]
-mod tests;
-mod tracker;
+mod online;
 
 use std::sync::Mutex;
-use tauri::ipc::{Channel, Response};
 use tokio::sync::oneshot;
 
 #[derive(Default)]
@@ -30,29 +20,31 @@ impl Active {
             slot.take();
         }
     }
+
+    // A new query or cancellation drops the response body and network future.
+    async fn run<T>(
+        &self,
+        id: u32,
+        lookup: impl std::future::Future<Output = Result<T, &'static str>>,
+    ) -> Result<T, &'static str> {
+        let cancelled = self.start(id);
+        let result = tokio::select! {
+            biased;
+            _ = cancelled => Err("已取消查询"),
+            result = lookup => result,
+        };
+        self.clear(id);
+        result
+    }
 }
 
 #[tauri::command]
-fn supports_peer_direct() -> bool {
-    cfg!(windows)
-}
-
-#[tauri::command]
-async fn resolve_magnet(
-    link: String,
+async fn lookup_online(
+    hash: String,
     id: u32,
-    direct_peers: Option<bool>,
-    progress: Channel<magnet::Progress>,
     active: tauri::State<'_, Active>,
-) -> Result<Response, String> {
-    let cancelled = active.start(id);
-    let result = tokio::select! {
-        biased;
-        _ = cancelled => Err("已取消解析".into()),
-        result = magnet::resolve(&link, direct_peers.unwrap_or(false), |p| { let _ = progress.send(p); }) => result,
-    };
-    active.clear(id);
-    result.map(Response::new)
+) -> Result<online::Summary, &'static str> {
+    active.run(id, online::lookup(&hash)).await
 }
 
 #[tauri::command]
@@ -64,11 +56,7 @@ fn cancel_magnet(id: u32, active: tauri::State<'_, Active>) {
 pub fn run() {
     tauri::Builder::default()
         .manage(Active::default())
-        .invoke_handler(tauri::generate_handler![
-            resolve_magnet,
-            cancel_magnet,
-            supports_peer_direct
-        ])
+        .invoke_handler(tauri::generate_handler![lookup_online, cancel_magnet])
         .run(tauri::generate_context!())
         .expect("failed to run FramePeek");
 }
