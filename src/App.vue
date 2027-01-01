@@ -575,11 +575,11 @@ function drop(e: DragEvent) {
                 失败后尝试直连
               </label>
               <p id="fallback-info">
-                先走系统路由（含 VPN/TUN）。找到节点却无法获取有效目录时，尝试直连 BT 节点。DNS、DHT 和 Tracker 仍走系统路由。
+                先走系统路由（含 VPN/TUN）。找到节点却无法获取有效目录时，仅对已尝试过的 BT 节点直连重试一轮。DNS、DHT 和 Tracker 仍走系统路由。
               </p>
               <p id="fallback-privacy">直连可能暴露真实出口 IP 并消耗移动流量。</p>
-              <p>设置会保留，从下次解析或重试起生效。</p>
               <p v-if="fallbackSaveFailed" role="alert">设置未能保存，重启后请重新检查。</p>
+              <p v-else>设置会保留，从下次解析或重试起生效。</p>
             </div>
             <button class="primary" @click="menu?.close()">完成</button>
           </div>

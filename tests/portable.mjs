@@ -103,7 +103,7 @@ function mockNative(metadata) {
 }
 
 for (const mobile of [false, true]) {
-  test(`模拟 ${mobile ? 'Android' : 'Windows'} IPC，失败后直连设置跨重启保存，只影响后续请求`, async (t) => {
+  test(`模拟 ${mobile ? 'Android' : 'Windows'} IPC，失败后直连设置刷新后保留，只影响后续请求`, async (t) => {
     const viewport = mobile ? { width: 360, height: 800 } : { width: 1230, height: 830 }
     const page = await openPage(t, viewport, mockNative)
     const settings = page.getByRole('button', { name: '设置', exact: true })
@@ -168,3 +168,19 @@ for (const mobile of [false, true]) {
     assert.equal(await fallback.isChecked(), false)
   })
 }
+
+test('本机存储不可写时提示设置未保存，刷新后不自动开启直连', async (t) => {
+  const page = await openPage(t, { width: 360, height: 800 }, mockNative)
+  await page.evaluate(() => {
+    Storage.prototype.setItem = () => { throw new DOMException('Storage unavailable') }
+  })
+  const settings = page.getByRole('button', { name: '设置', exact: true })
+  const choice = page.getByRole('checkbox', { name: '失败后尝试直连' })
+  await settings.click()
+  await choice.check()
+  await page.getByRole('alert').filter({ hasText: '设置未能保存' }).waitFor()
+  assert.equal(await page.getByText(/设置会保留/).count(), 0)
+  await page.reload()
+  await settings.click()
+  assert.equal(await choice.isChecked(), false)
+})
