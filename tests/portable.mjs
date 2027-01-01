@@ -543,6 +543,19 @@ test('只手动检查更新，区分未发布、已最新、缺少安装包和�
   assert.deepEqual(await storage(page), saved)
 })
 
+test('升级后再次检查显示当前测试版本号，不能重复安装', async (t) => {
+  const page = await openPage(t, phone, mockNative)
+  await button(page, '设置').click()
+  const dialog = page.getByRole('dialog')
+  const version = (await dialog.innerText()).match(/当前版本 v([0-9.]+)/)[1]
+  await button(page, '检查测试版').click()
+  await page.evaluate((version) => window.update.finish({ status: 'current', version }), version)
+  await dialog.getByText('已是最新测试版 v' + version + '。').waitFor()
+  assert.equal(await button(page, '下载测试版').count(), 0)
+  assert.equal(await button(page, '安装测试版').count(), 0)
+  assert.equal((await calls(page)).length, 1)
+})
+
 for (const [platform, channel] of [
   ['android', 'stable'], ['android', 'beta'], ['windows', 'stable'], ['windows', 'beta'],
 ]) {

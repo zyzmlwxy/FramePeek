@@ -78,3 +78,13 @@ CI 只上传 Actions Artifacts，不创建 Release。维护者可按[项目约�
 GitHub API 必须返回上传完成的附件、匹配的下载地址、准确字节数和形如 `sha256:…` 的 `digest`。摘要可检查下载完整性，不能独立验证发布者身份。Windows 更新依赖 GitHub 仓库及发布权限安全。
 
 Android 覆盖更新要求同包名、同签名且 `versionCode` 递增。测试版要沿用同一签名密钥，上传前执行 `bash scripts/verify-beta-apk.sh 已信任的旧版.apk FramePeek-vX.Y.Z-android-arm64-debug.apk`，检查证书集合、包名、架构以及递增的版本名和版本号。Actions 每次使用临时调试签名，不能直接拿来给已有测试用户升级。正式分发前需确定长期签名方案，并为正式构建加入与调试包等效的安装桥接和权限配置。密钥不得入库。
+
+### 手动预发布测试版
+
+在干净的云端检出中使用 GitHub CLI、jq、unzip、Node 和已配置的 Android 工具链。在仓库外准备已信任的上版测试 APK、从本次提交构建的同签名新版 APK、该提交成功运行的 Windows x64 Artifact 原始 ZIP 和面向用户的更新说明。使用对应的 Actions 运行 ID。
+
+```sh
+bash scripts/publish-beta.sh "$RUN_ID" "$PREVIOUS_APK" "$NEW_APK" "$WINDOWS_ZIP" "$NOTES"
+```
+
+默认仅校验，脚本会读取 GitHub 上的运行记录和归档摘要。核对内容后在同一命令末尾追加 `--publish`，创建绑定当前提交的预发布草稿。脚本检查两份附件的名称、大小、地址、SHA-256 和上传状态，再以非 Latest 的 Pre-release 公开。若中途失败，先检查已有草稿和标签，避免重复创建。不要覆盖已有标签或上传签名密钥。发布后复核[测试版列表](https://api.github.com/repos/zyzmlwxy/FramePeek/releases?per_page=30)和两个下载地址，并确认正式版渠道未发生变化。

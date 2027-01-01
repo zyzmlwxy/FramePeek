@@ -44,11 +44,15 @@ async function check(target: UpdateChannel) {
       message.value = ''
       return
     }
-    message.value = {
-      current: beta.value ? '没有比当前版本更新的测试版。' : '已是最新版本。',
-      unpublished: beta.value ? 'GitHub 上暂无测试版。' : 'GitHub 上暂无正式发布的版本。',
-      missing: beta.value ? '新测试版尚未提供适用于本设备的安装包。' : '新版本尚未提供适用于本设备的安装包。',
-    }[answer.status]
+    if (answer.status === 'current' && answer.version === version && beta.value) {
+      message.value = `已是最新测试版 v${version}。`
+    } else {
+      message.value = {
+        current: beta.value ? '没有比当前版本更新的测试版。' : '已是最新版本。',
+        unpublished: beta.value ? 'GitHub 上暂无测试版。' : 'GitHub 上暂无正式发布的版本。',
+        missing: beta.value ? '新测试版尚未提供适用于本设备的安装包。' : '新版本尚未提供适用于本设备的安装包。',
+      }[answer.status]
+    }
   } catch (err) {
     if (requestId !== id) return
     error.value = typeof err === 'string' && err ? err : '检查失败，请检查网络后重试。'

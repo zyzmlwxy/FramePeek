@@ -1,6 +1,6 @@
 # FramePeek · 帧览
 
-**v0.2.11（未发布）** 帧览在 Windows 和 Android 上通过 [whatslink.info](https://whatslink.info/) 查询磁力链接的资源摘要。应用内显示名称、总大小、文件数量和类型，默认预览服务提供的首张截图。服务不提供逐文件目录，帧览也不连接 BT 节点、读取或上传种子文件。
+**v0.2.12（测试版）** 帧览在 Windows 和 Android 上通过 [whatslink.info](https://whatslink.info/) 查询磁力链接的资源摘要。应用内显示名称、总大小、文件数量和类型，默认预览服务提供的首张截图。服务不提供逐文件目录，帧览也不连接 BT 节点、读取或上传种子文件。
 
 ## 查询摘要和查看截图
 
@@ -36,9 +36,9 @@
 
 | 产物 | 使用方式 |
 | --- | --- |
-| `FramePeek-v0.2.11-windows-x64.exe` | 在 Windows 10/11 x64 直接运行，系统需要 [WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/) |
-| `FramePeek-v0.2.11-android-arm64-debug.apk` | 仅供 ARM64 设备调试。不同 Actions 运行使用的临时签名不同，无法相互覆盖安装 |
-| `FramePeek-v0.2.11-offline.html` | 单独保存并用浏览器打开，仅体验内置示例 |
+| `FramePeek-v0.2.12-windows-x64.exe` | 在 Windows 10/11 x64 直接运行，系统需要 [WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/) |
+| `FramePeek-v0.2.12-android-arm64-debug.apk` | 仅供 ARM64 设备调试。不同 Actions 运行使用的临时签名不同，无法相互覆盖安装 |
+| `FramePeek-v0.2.12-offline.html` | 单独保存并用浏览器打开，仅体验内置示例 |
 
 ## 在客户端更新
 
