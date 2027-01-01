@@ -1,0 +1,60 @@
+# 云端开发与构建
+
+## 从干净检出开始
+
+推荐使用 Ubuntu 24.04 x64 云端主机。用普通用户在仓库根目录执行脚本，系统包安装需要 root 或 sudo。首次安装需要访问 Ubuntu 软件源、Node.js、npm、Rust 和 crates.io，Android 还需要 Google、Gradle 和 Maven 仓库。
+
+```bash
+git clone --branch main https://github.com/zyzmlwxy/FramePeek.git
+cd FramePeek
+git switch -c task/my-change
+bash scripts/setup-cloud.sh
+source scripts/env.sh
+```
+
+`setup-cloud.sh` 可重复运行。它调用 [Linux 依赖脚本](../scripts/install-linux-deps.sh) 安装编译工具、WebKitGTK 4.1、OpenSSL、AppIndicator 等组件，复用 Node.js 24 或下载经 SHA-256 校验的 Linux x64 包，安装 `package.json` 指定的 pnpm 11.25.0、Rust stable、rustfmt 和 Clippy。前端使用 `pnpm install --frozen-lockfile`，Rust 使用 `cargo fetch --locked`。Tauri 2 CLI 来自项目依赖，无需全局安装。缺少系统 Chrome 或 Chromium 且未指定 `CHROME_PATH` 时，脚本会下载 Playwright 的无头 Chromium 供离线回归使用。
+
+- 新终端只需再次执行 `source scripts/env.sh`。脚本不修改登录配置，Node 和 pnpm 的安装位置在用户目录下。
+- 镜像已有系统包时可加 `--skip-system`。缺少 sudo 和 WebKitGTK 时，可在宿主机用该参数开发前端，在有系统包的 Ubuntu 容器或 Actions 的 Rust 任务中跑原生检查。`pkg-config --modversion webkit2gtk-4.1` 可确认环境。
+- 前端用 `pnpm dev`，桌面联调用 `pnpm tauri dev --features local-fixtures`。后者需要图形会话，仅允许回环地址，不访问在线服务。联调 BT 前先在设置中选择 BT。在线摘要用模拟 IPC 验证，见 [测试指南](TESTING.md)。
+- 保留 `pnpm-lock.yaml` 和 `src-tauri/Cargo.lock`。升级依赖时检查实际锁文件差异，重新验证网页、Windows 和 Android。Rust stable 会滚动更新，Runner 与 SDK 补丁也可能变化，排查时记录日志中的工具版本。
+
+## 平台构建
+
+### 网页
+
+`pnpm build` 输出嵌入客户端的 `dist/`。运行 `pnpm portable` 后只需分发 `portable/index.html`，同目录的 `open.js` 仅供源码首页跳转。运行 `pnpm test:portable` 检查单文件在断网状态下的行为。
+
+### Windows 10/11 x64
+
+优先使用 Windows Runner。自行在 Windows 云主机复现时需安装 Visual Studio C++ Build Tools、Windows SDK、WebView2、Rust stable MSVC、Node.js 24 和 pnpm 11.25.0。先安装锁定的前端依赖，再运行以下命令。
+
+```powershell
+pnpm install --frozen-lockfile
+pnpm tauri build --ci --no-bundle --target x86_64-pc-windows-msvc -- --locked
+```
+
+输出为 `src-tauri/target/x86_64-pc-windows-msvc/release/framepeek.exe`。已有 `CARGO_TARGET_DIR` 时从该目录查找目标三元组。Tauri 在编译前运行 `pnpm build`，前端嵌入 EXE，无需分发 `dist/` 或生成安装器。
+
+### Android ARM64
+
+```bash
+bash scripts/setup-cloud.sh --android
+source scripts/env.sh --android
+pnpm tauri android init --ci --skip-targets-install
+pnpm tauri android build --ci --debug --apk --target aarch64 -- --locked
+find src-tauri/gen/android/app/build/outputs/apk -name '*-debug.apk' -type f
+```
+
+- 使用带 `javac` 的 JDK 21。环境脚本依次检查 `JAVA_HOME`、PATH 和发行版安装的 JDK 21。找不到合适的编译器时，脚本下载并校验 Temurin 21，安装到用户目录，使用 `--skip-system` 时也可运行。
+- [Android 脚本](../scripts/setup-android.sh) 复用 `ANDROID_HOME`，默认为 `$HOME/Android/Sdk`。缺少命令行工具时下载并校验 Google 官方 Linux 包。首次运行按提示阅读并接受 SDK 许可，CI 自动处理所需组件的许可。
+- Tauri 2.13.1 的库和应用模板分别使用 API 36 和 37。安装 Platform 36、37.0，Build Tools 36.0.0、37.0.0，platform-tools、NDK r29（29.0.14206865）和 Rust 目标 `aarch64-linux-android`。环境脚本设置 `NDK_HOME`。
+- 首次检出或重新生成工程时运行 `android init`，平时可直接构建。对上面找到的 APK 执行 `bash scripts/verify-apk.sh 文件路径.apk`。不提交 `src-tauri/gen/`、Gradle 缓存、密钥或本机配置。调试签名随 Runner 变化。
+- `src-tauri/build.rs` 在构建时为生成的 Android 清单添加 `android.permission.ACCESS_NETWORK_STATE` 普通权限，供直连重试时读取网络状态。无需手改生成工程，APK 校验脚本会检查最终声明。
+- 在 Windows 上交叉构建 Android 时，如 NDK 链接报 `cannot find version script` 并出现乱码，改用纯英文的仓库和编译缓存路径，或为该 PowerShell 会话指定英文路径的 `CARGO_TARGET_DIR`。
+
+## 自动化交付
+
+[FramePeek CI](../.github/workflows/ci.yml) 在向 `main` 提交 PR、更新 PR 和推送到 `main` 时运行。同一 PR 的新提交会取消旧运行。工作流进入默认分支后，可从 [Actions](https://github.com/zyzmlwxy/FramePeek/actions) 选择 **FramePeek CI → Run workflow** 和待验证分支。
+
+四个任务并行运行。前端任务检查版本一致性、类型、单测、两种网页构建与离线交互。Linux 检查 Rust 格式、Clippy 和回环协议。Windows 额外运行平台单测并检查 x64 PE，Android 自动初始化工程并校验 APK。只读仓库内容，缓存 pnpm、Cargo 和 Gradle 依赖。每个构建任务只上传该平台的单个文件，下载方式见 [README](../README.md#获取试用版)。验证通过后通过 PR 审查合并，正式发布需单独确认。
