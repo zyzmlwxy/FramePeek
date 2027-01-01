@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ChevronUp, Image, Images, Maximize, RotateCcw, X } from '@lucide/vue'
 import { cancelScreenshot, loadScreenshot } from './magnet'
 
@@ -19,6 +19,9 @@ let pendingIndex = 0
 const cache = new Map<number, string>()
 let sequence = 0
 watch(screen, (el) => el?.scrollIntoView({ block: 'nearest' }), { flush: 'post' })
+
+// The panel is keyed by query ID and only mounted for a nonempty gallery.
+onMounted(() => { void select(0) })
 
 function collapse() {
   if (view.value?.status === 'loading') {
@@ -94,7 +97,7 @@ onBeforeUnmount(() => {
       </button>
     </header>
     <p class="metric-note">
-      点击编号加载截图，每张最多 2 MiB。{{ external.length
+      首张自动预览，点击编号切换。每张最多 2 MiB。{{ external.length
         ? (allowed ? '本次已允许访问 whatslink.link。' : '访问 whatslink.link 前会先询问。')
         : '图片来自 whatslink.info。' }}
     </p>
@@ -109,16 +112,6 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </dialog>
-    <div class="choices" role="group" aria-label="选择截图">
-      <button
-        v-for="n in count"
-        :key="n"
-        :aria-pressed="view?.index === n - 1"
-        @click="select(n - 1)"
-      >
-        <Image :size="15" />截图 {{ n }}
-      </button>
-    </div>
     <div v-if="view" ref="screen" class="screen" :class="{ blank: view.status !== 'ready' }">
       <template v-if="view.status === 'ready'">
         <button :key="view.index" class="preview" aria-label="放大截图" title="放大截图" @click="enlarge">
@@ -142,6 +135,16 @@ onBeforeUnmount(() => {
           <RotateCcw :size="16" />重试加载
         </button>
       </div>
+    </div>
+    <div class="choices" role="group" aria-label="选择截图">
+      <button
+        v-for="n in count"
+        :key="n"
+        :aria-pressed="view?.index === n - 1"
+        @click="select(n - 1)"
+      >
+        <Image :size="15" />截图 {{ n }}
+      </button>
     </div>
   </section>
 </template>

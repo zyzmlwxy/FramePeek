@@ -1,8 +1,8 @@
 # FramePeek 路线图
 
-## v0.2.9（未发布）
+## v0.2.10（未发布）
 
-Windows 和 Android 通过 whatslink.info 查询摘要，按编号加载和放大已有截图。访问 whatslink.link 截图前需另行同意，授权仅本次查询有效。两端可在设置中手动检查、下载和安装更新。仓库尚无正式 Release，当前试用包通过 Actions 分发。普通浏览器和离线 HTML 只展示内置示例。
+Windows 和 Android 通过 whatslink.info 查询摘要，默认预览首张截图，点击编号切换，点击图片放大。访问 whatslink.link 截图前需另行同意，授权仅本次查询有效。两端可在设置中手动检查、下载和安装更新。仓库尚无正式 Release，当前试用包通过 Actions 分发。普通浏览器和离线 HTML 只展示内置示例。
 
 ## 近期重点
 

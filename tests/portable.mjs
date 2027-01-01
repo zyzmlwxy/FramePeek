@@ -141,17 +141,14 @@ async function checkImage(container, name, src) {
   assert.equal(await image.getAttribute('src'), src)
 }
 
-test('外站截图须确认后加载，授权仅对本次查询有效', async (t) => {
+test('外站首图自动询问，确认后直接预览，授权仅对本次查询有效', async (t) => {
   const page = await openPage(t, phone, mockNative)
   const saved = await storage(page)
   const queryId = await showSummary(page, 3, [0, 2])
   const consent = page.getByRole('dialog', { name: '允许加载外站截图' })
-  await button(page, '截图 1').click()
+  await consent.waitFor()
   assert.match(await consent.innerText(), /whatslink\.link.*IP 和图片路径/)
-  await button(page, '取消').click()
-  assert.equal((await calls(page)).length, 1)
-
-  await button(page, '截图 1').click()
+  assert.deepEqual(await calls(page), [{ command: 'lookup_online', hash, id: queryId }])
   await button(page, '允许并加载').click()
   const data = await png(page, 'navy')
   for (const index of [0, 1, 2]) {
@@ -163,16 +160,38 @@ test('外站截图须确认后加载，授权仅对本次查询有效', async (t
     })
     await page.evaluate((src) => window.shot.finish(src), data)
     await checkImage(gallery(page), name, data)
+    assert.equal((await calls(page)).length, index + 2)
   }
   await button(page, '清除结果').click()
-  await showSummary(page, 3, [0, 2])
+  const nextId = await showSummary(page, 3, [0, 2])
+  await consent.waitFor()
   const before = await calls(page)
+  assert.deepEqual(before.at(-1), { command: 'lookup_online', hash, id: nextId })
+  await button(page, '取消').click()
+  assert.match(await panel(page).innerText(), /合成测试视频/)
+  assert.equal(await gallery(page).locator('img').count(), 0)
+  assert.deepEqual(await calls(page), before)
   await button(page, '截图 1').click()
   await consent.waitFor()
   await page.keyboard.press('Escape')
   await consent.waitFor({ state: 'hidden' })
   assert.deepEqual(await calls(page), before)
   assert.deepEqual(await storage(page), saved)
+})
+
+test('混合来源仅自动加载同站首图，选择外站图时才询问', async (t) => {
+  const page = await openPage(t, desktop, mockNative)
+  const queryId = await showSummary(page, 2, [1])
+  const data = await png(page, 'teal')
+  await page.evaluate((src) => window.shot.finish(src), data)
+  await checkImage(gallery(page), '截图 1', data)
+  await button(page, '截图 2').click()
+  await button(page, '取消').click()
+  await checkImage(gallery(page), '截图 1', data)
+  assert.deepEqual(await calls(page), [
+    { command: 'lookup_online', hash, id: queryId },
+    { command: 'load_screenshot', queryId, index: 0, id: 1 },
+  ])
 })
 
 async function checkNoFileImport(page) {
@@ -271,7 +290,7 @@ for (const [device, viewport] of [['桌面', desktop], ['手机', phone]]) {
     assert.equal((await calls(page)).length, 1)
   })
 
-  test(`截图按需加载，支持放大和收起，清除后不留存（${device}）`, async (t) => {
+  test(`查询后自动预览首图，支持放大和收起，清除后不留存（${device}）`, async (t) => {
     const page = await openPage(t, viewport, mockNative)
     const saved = await storage(page)
     const queryId = await showSummary(page)
@@ -279,15 +298,16 @@ for (const [device, viewport] of [['桌面', desktop], ['手机', phone]]) {
     assert.equal(await preview.getByRole('button', { name: /^截图 \d+$/ }).count(), 3)
     assert.doesNotMatch(await preview.innerText(), /\d+:\d+:\d+/)
     assert.equal(await preview.locator('img').count(), 0)
-    assert.deepEqual(await calls(page), [{ command: 'lookup_online', hash, id: queryId }])
-
+    await button(page, '取消加载').waitFor()
+    assert.equal(await button(page, '截图 1').getAttribute('aria-pressed'), 'true')
+    assert.deepEqual(await calls(page), [
+      { command: 'lookup_online', hash, id: queryId },
+      { command: 'load_screenshot', queryId, index: 0, id: 1 },
+    ])
     const data = await png(page, 'teal')
-    await button(page, '截图 1').click()
-    const request = (await calls(page)).at(-1)
-    assert.ok(Number.isInteger(request.id))
-    assert.deepEqual(request, { command: 'load_screenshot', queryId, index: 0, id: request.id })
     await page.evaluate((src) => window.shot.finish(src), data)
     await checkImage(preview, '截图 1', data)
+    assert.equal((await calls(page)).length, 2)
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
 
     await button(page, '放大截图').click()
@@ -309,19 +329,49 @@ for (const [device, viewport] of [['桌面', desktop], ['手机', phone]]) {
     assert.equal((await page.content()).includes(data), false)
     assert.deepEqual((await calls(page)).at(-1), { command: 'cancel_magnet', id: queryId })
     assert.deepEqual(await storage(page), saved)
-    await showSummary(page)
-    await button(page, '截图 1').click()
-    assert.equal((await calls(page)).at(-1).command, 'load_screenshot')
+    const nextId = await showSummary(page)
+    assert.notEqual(nextId, queryId)
+    assert.deepEqual((await calls(page)).at(-1), {
+      command: 'load_screenshot', queryId: nextId, index: 0, id: 1,
+    })
     assert.equal(await preview.locator('img').count(), 0)
   })
 }
+
+test('自动预览可取消，清除查询后迟到的首图不能恢复', async (t) => {
+  const page = await openPage(t, phone, mockNative)
+  const data = await png(page, 'orange')
+  const queryId = await showSummary(page, 1)
+  await button(page, '取消加载').click()
+  await page.evaluate((src) => window.shot.finish(src), data)
+  assert.equal(await gallery(page).locator('img').count(), 0)
+  assert.deepEqual(await calls(page), [
+    { command: 'lookup_online', hash, id: queryId },
+    { command: 'load_screenshot', queryId, index: 0, id: 1 },
+    { command: 'cancel_screenshot', queryId, id: 1 },
+  ])
+
+  const nextId = await showSummary(page)
+  assert.deepEqual((await calls(page)).at(-1), {
+    command: 'load_screenshot', queryId: nextId, index: 0, id: 1,
+  })
+  await button(page, '清除结果').click()
+  assert.deepEqual((await calls(page)).at(-1), { command: 'cancel_magnet', id: nextId })
+  await page.evaluate((src) => window.shot.finish(src), data)
+  await page.locator('canvas').waitFor()
+  assert.equal(await panel(page).count(), 0)
+  assert.equal((await page.content()).includes(data), false)
+})
 
 test('只保留最近查看的三张截图，重新访问会更新缓存顺序', async (t) => {
   const page = await openPage(t, phone, mockNative)
   await showSummary(page, 12)
   const preview = gallery(page)
   const data = await png(page, 'navy')
-  for (const [n, cached] of [[1, false], [2, false], [3, false], [1, true], [12, false], [1, true], [2, false]]) {
+  await page.evaluate((src) => window.shot.finish(src), data)
+  await checkImage(preview, '截图 1', data)
+  assert.equal((await calls(page)).length, 2)
+  for (const [n, cached] of [[2, false], [3, false], [1, true], [12, false], [1, true], [2, false]]) {
     const before = (await calls(page)).length
     await button(page, '截图 ' + n).click()
     assert.equal((await calls(page)).length, before + (cached ? 0 : 1))
@@ -337,7 +387,6 @@ test('切换和取消截图请求时忽略旧结果，失败后仅手动重试',
   const preview = gallery(page)
   const first = await png(page, 'orange')
   const second = await png(page, 'teal')
-  await button(page, '截图 1').click()
   await page.evaluate(() => { window.finishFirst = window.shot.finish })
   await button(page, '截图 2').click()
   await page.evaluate((src) => window.shot.finish(src), second)
@@ -374,9 +423,10 @@ test('拒绝外部图片地址、SVG 和损坏的 PNG，截图异常不影响摘
   const preview = gallery(page)
   const invalid = ['https://example.invalid/image.png', 'data:image/svg+xml;base64,PHN2Zy8+', 'data:image/png;base64,YWJj']
   for (const [index, src] of invalid.entries()) {
-    await button(page, index ? '重试加载' : '截图 1').click()
+    if (index > 0) await button(page, '重试加载').click()
     await page.evaluate((src) => window.shot.finish(src), src)
     await preview.getByRole('alert').waitFor()
+    assert.equal((await calls(page)).length, index + 2)
     assert.equal(await preview.locator('img, iframe, a').count(), 0)
     assert.match(await panel(page).innerText(), /合成测试视频/)
   }
@@ -385,7 +435,6 @@ test('拒绝外部图片地址、SVG 和损坏的 PNG，截图异常不影响摘
 test('新查询使上次截图失效，异常数量不生成截图入口', async (t) => {
   const page = await openPage(t, desktop, mockNative)
   const previous = await showSummary(page)
-  await button(page, '截图 1').click()
   await submit(page)
   await page.evaluate(() => window.lookup.finish({
     name: '下一个摘要', size: 1, count: 1, fileType: 'image', screenshotCount: 13,
@@ -396,6 +445,7 @@ test('新查询使上次截图失效，异常数量不生成截图入口', async
   assert.equal(await panel(page).locator('img').count(), 0)
   assert.match(await panel(page).innerText(), /暂无可用截图/)
   assert.ok((await calls(page)).some((call) => call.command === 'cancel_magnet' && call.id === previous))
+  assert.equal((await calls(page)).filter((call) => call.command === 'load_screenshot').length, 1)
 })
 
 test('阻止外部网址和纯 v2 链接进入查询命令', async (t) => {
@@ -425,7 +475,7 @@ test('在线查询需主动重试，取消后旧结果不能覆盖新摘要', as
   }))
   await result.getByRole('heading', { name: '在线摘要' }).waitFor()
   await page.evaluate(() => window.finishLate({
-    name: '过期的结果', count: 1, size: 42, fileType: 'text',
+    name: '过期的结果', count: 1, size: 42, fileType: 'video', screenshotCount: 2,
   }))
   assert.deepEqual(await result.locator('dd').allInnerTexts(), ['未知', '12 个', '未知'])
   assert.match(await result.innerText(), /多文件合集/)

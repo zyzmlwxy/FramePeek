@@ -232,7 +232,7 @@ function retryLookup() {
       </form>
       <p v-if="native" class="source-note">
         <Info :size="14" />
-        <span>点击查询后，仅通过 HTTPS 向 whatslink.info 发送资源标识。服务可见你的 IP。</span>
+        <span>查询将通过 HTTPS 向 whatslink.info 发送资源标识，并自动预览首张截图。服务可见你的 IP。访问 whatslink.link 前会先询问。</span>
       </p>
       <div v-if="error" class="error" role="alert">
         {{ error }}<button class="icon push" aria-label="关闭提示" @click="error = ''"><X /></button>
@@ -374,9 +374,9 @@ function retryLookup() {
               <h3>查询资源摘要</h3>
               <p>粘贴 v1 或混合磁力链接，点击「查询」。whatslink.info 可提供名称、总大小、文件数和类型。结果未经校验，不含完整目录。</p>
               <h3>查看在线截图</h3>
-              <p>如果服务提供截图，点击编号即可查看，再点图片放大。最多列出 12 张，每张限 2 MiB。只能查看现有截图，无法指定视频时间取帧。</p>
+              <p>查询后自动预览首张可用截图。点击编号切换，点击图片放大。最多列出 12 张，每张限 2 MiB。只能查看现有截图，无法指定视频时间取帧。</p>
               <h3>隐私</h3>
-              <p>查询和重试仅通过 HTTPS 发送资源标识。截图按需从 whatslink.info 加载，来自 whatslink.link 的图片须另行确认。服务可见你的 IP，可能保留请求记录。取消只能停止等待。清除结果会丢弃内存中的截图和本次授权。应用不保存查询历史。</p>
+              <p>查询和重试仅通过 HTTPS 发送资源标识。首张截图会自动加载，来自 whatslink.link 的图片须先确认授权。服务可见你的 IP，可能保留请求记录。取消只能停止等待。清除结果会丢弃内存中的截图和本次授权。应用不保存查询历史。</p>
               <h3>应用更新</h3>
               <p>在「设置」中点击「检查更新」，查看 GitHub 上已发布的版本。下载完成并通过校验后，再选择是否安装。</p>
             </template>

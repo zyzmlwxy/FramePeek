@@ -21,9 +21,9 @@ Windows 10/11 x64 和 Android ARM64 共用 Vue 3 界面与 Rust 后端。Tauri 2
 ### 按需截图
 
 1. `src-tauri/src/online/screenshots.rs` 从 `screenshots[].screenshot` 读取地址，按顺序去重后保留前 12 个有效地址。同站仅接受 whatslink.info 的 HTTPS 路径 `/image` 或 `/image/…`，支持根相对地址和查询参数。外站仅接受 whatslink.link 的 HTTPS 路径 `/image/单个标识`，不带查询参数或片段。
-2. Rust 向前端返回数量 `screenshotCount`、外站索引 `externalScreenshots` 和无图原因 `screenshotIssue`，不传地址。`src/OnlineScreenshots.vue` 首次选中外站图片时提示域名和访问风险。用户同意后，本次查询的外站请求才带 `allowExternal: true`。Rust 根据 `load_screenshot` 的查询 ID 和从零开始的索引查找地址，缺少授权时拒绝访问外站。切换或取消时按独立请求 ID 调用 `cancel_screenshot`。
+2. Rust 向前端返回数量 `screenshotCount`、外站索引 `externalScreenshots` 和无图原因 `screenshotIssue`，不传地址。`src/OnlineScreenshots.vue` 按查询 ID 挂载，有图时自动选择索引 0。首次加载外站图片前提示域名和访问风险。用户同意后，本次查询的外站请求才带 `allowExternal: true`。Rust 根据 `load_screenshot` 的查询 ID 和从零开始的索引查找地址，缺少授权时拒绝访问外站。切换或取消时按独立请求 ID 调用 `cancel_screenshot`。
 3. Rust 检查响应类型、文件头和图片尺寸。仅支持静态 JPEG、PNG、WebP，每张限 2 MiB，宽高各不超过 4096 像素，总像素不超过 8,388,608。通过 IPC 返回内联图片数据，WebView 不直接访问远程图片。
-4. 组件缓存当前查询最近查看的 3 张图。收起或放大不会重复下载。加载失败时保留摘要，用户可以重试。服务的 `time` 字段单位未明确，界面不换算时间。
+4. 组件缓存当前查询最近查看的 3 张图。收起或放大不会重复下载。其余截图只在用户点击编号后加载。失败时保留摘要，用户可以重试。服务的 `time` 字段单位未明确，界面不换算时间。
 
 ### 请求生命周期
 
