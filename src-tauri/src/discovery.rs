@@ -34,12 +34,14 @@ const MAX_PACKET: usize = 2048;
 const RPC_TIMEOUT: Duration = Duration::from_millis(2300);
 pub(crate) const ROUND_TIMEOUT: Duration = Duration::from_secs(12);
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Stats {
     pub round: u8,
     pub routers: usize,
     pub replies: usize,
     found: bool,
+    // Private to this lookup. Never report node addresses to the UI.
+    deferred: [Option<(Id, Addr)>; PARALLEL],
 }
 
 pub(crate) fn routers() -> &'static [&'static str] {
@@ -66,13 +68,26 @@ pub(crate) async fn search(
             break;
         }
         stats.round = round;
+        let mut queue = Frontier {
+            deferred: std::mem::take(&mut stats.deferred),
+            ..Frontier::default()
+        };
         report(stats);
         // Seed replies can be stale or empty. A new socket, node ID and
         // random find_node targets give a second independent starting point.
         tokio::select! {
             biased;
             _ = peers.closed() => break,
-            _ = timeout(budget, lookup(hash, peers, seeds, &mut stats, &report)) => {}
+            _ = timeout(budget, lookup(hash, peers, seeds, &mut stats, &mut queue, &report)) => {}
+        }
+        if round == 1 {
+            // Carry only the nearest unsent referrals across a round timeout
+            // or query limit. Never replay pending requests from the old socket.
+            let mut remaining = queue
+                .todo
+                .into_iter()
+                .filter_map(|(key, addr)| Some((key?, addr)));
+            stats.deferred = std::array::from_fn(|_| remaining.next());
         }
         if stats.found {
             break;
@@ -86,6 +101,7 @@ struct Frontier {
     // None is a bootstrap router and sorts before all XOR distances.
     todo: BTreeSet<(Option<Id>, Addr)>,
     seen: HashSet<Ipv4Addr>,
+    deferred: [Option<(Id, Addr)>; PARALLEL],
 }
 
 impl Frontier {
@@ -96,8 +112,22 @@ impl Frontier {
         } else {
             allowed(addr)
         };
-        if permitted && self.seen.insert(*addr.ip()) {
+        if !permitted {
+            return;
+        }
+        if self.seen.insert(*addr.ip()) {
             self.todo.insert((distance, addr));
+        } else if distance.is_none() {
+            // A late DNS answer takes priority over an unsent referral.
+            let old = self
+                .todo
+                .iter()
+                .find(|(key, node)| key.is_some() && node.ip() == addr.ip())
+                .copied();
+            if let Some(item) = old {
+                self.todo.remove(&item);
+                self.todo.insert((None, addr));
+            }
         }
     }
 }
@@ -120,6 +150,7 @@ async fn lookup(
     peers: &Sender<Addr>,
     seeds: &[&str],
     stats: &mut Stats,
+    queue: &mut Frontier,
     report: &impl Fn(Stats),
 ) -> Result<()> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
@@ -128,7 +159,6 @@ async fn lookup(
         .map(|&host| timeout(Duration::from_secs(4), lookup_host(host)))
         .collect::<FuturesUnordered<_>>();
     let local: Id = rand::random();
-    let mut queue = Frontier::default();
     let mut pending = HashMap::<Addr, Request>::new();
     let mut found = HashSet::new();
     let mut sent = 0;
@@ -170,6 +200,13 @@ async fn lookup(
                         queue.add(addr, None);
                     }
                 }
+                // Don't stall normal discovery on slow DNS. Only release
+                // deferred nodes once all new bootstrap IPs are reserved.
+                if routers.is_empty() {
+                    for (key, addr) in queue.deferred.into_iter().flatten() {
+                        queue.add(addr, Some(key));
+                    }
+                }
             }
             _ = sleep_until(wake.unwrap_or(now)), if wake.is_some() => {}
             incoming = socket.recv_from(&mut buffer), if !pending.is_empty() => {
@@ -192,6 +229,8 @@ async fn lookup(
                 }
                 stats.replies += 1;
                 report(*stats);
+                // Apply the peer cap after filtering and deduplication over
+                // all replies. MAX_PACKET already bounds each decoded list.
                 for addr in reply.peers {
                     if !allowed(addr) || !found.insert(addr) {
                         continue;
@@ -273,7 +312,7 @@ fn decode(packet: &[u8], tx: Tx) -> Option<Reply> {
         if !remainder.is_empty() {
             return None;
         }
-        for node in nodes.iter().take(16) {
+        for node in nodes {
             reply
                 .nodes
                 .push((node[..20].try_into().ok()?, compact(&node[20..])?));
@@ -287,13 +326,13 @@ fn decode(packet: &[u8], tx: Tx) -> Option<Reply> {
             let bytes = value.bytes()?;
             let (endpoints, rest) = bytes.as_chunks::<6>();
             if rest.is_empty() && !bytes.len().is_multiple_of(18) {
-                for endpoint in endpoints.iter().take(MAX_PEERS) {
+                for endpoint in endpoints {
                     reply.peers.push(compact(endpoint)?);
                 }
             }
         } else {
             // BEP 5 / 32: one endpoint per item, possibly mixed IPv4/IPv6.
-            for value in values.iter().take(MAX_PEERS) {
+            for value in values {
                 if let Some(addr) = compact(value.bytes()?) {
                     reply.peers.push(addr);
                 }
@@ -374,7 +413,9 @@ pub(crate) mod tests {
         for len in [0, 5, 7, 13, 18, 36] {
             assert!(peers(&packed[..len]).is_empty());
         }
-        assert_eq!(peers(&packed).len(), MAX_PEERS);
+        // The wire parser is packet-bounded. The lookup applies MAX_PEERS
+        // after filtering out duplicates and forbidden endpoints.
+        assert_eq!(peers(&packed).last(), Some(&second));
 
         // A packed string inside a multi-item list must not yield extra peers.
         let mixed = b"6:valuesl12:abcdefghijkl6:\x7f\0\0\x01\x1a\xe1e";
@@ -391,10 +432,22 @@ pub(crate) mod tests {
             Some(distance([1; 20], hash)),
         );
         queue.add(near, Some(distance([254; 20], hash)));
-        queue.add("127.0.0.1:8888".parse().unwrap(), None);
+        // A second referral for the same IP cannot change its port.
+        queue.add("127.0.0.1:8888".parse().unwrap(), Some([0; 20]));
         queue.add("192.168.1.1:6881".parse().unwrap(), None);
         assert_eq!(queue.todo.len(), 2);
         assert_eq!(queue.todo.pop_first().unwrap().1, near);
+    }
+
+    #[test]
+    fn a_late_bootstrap_address_replaces_an_unsent_referral() {
+        let mut queue = Frontier::default();
+        let seed = Addr::new(Ipv4Addr::LOCALHOST, 6881);
+        queue.add(Addr::new(Ipv4Addr::LOCALHOST, 4444), Some([0; 20]));
+        queue.add(seed, None);
+        queue.add(seed, Some([1; 20]));
+        assert_eq!(queue.todo.pop_first(), Some((None, seed)));
+        assert!(queue.todo.is_empty());
     }
 
     #[tokio::test]
@@ -463,6 +516,124 @@ pub(crate) mod tests {
         router.send_to(&response(tid, &nodes), addr).await.unwrap();
         let (addr, tid) = request(node, b"get_peers").await;
         node.send_to(&response(tid, payload), addr).await.unwrap();
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn useful_entries_after_invalid_prefixes_reach_the_resolver() {
+        let router = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let node = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+        let seed = router.local_addr().unwrap().to_string();
+        for packed in [false, true] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(MAX_PEERS + 1);
+            let remote = async {
+                let (client, tid) = request(&router, b"find_node").await;
+                // 16 unusable nodes, then one usable one.
+                let mut nodes = b"5:nodes442:".to_vec();
+                nodes.extend_from_slice(&[0; 16 * 26]);
+                nodes.extend_from_slice(b"01234567890123456789\x7f\0\0\x02");
+                nodes.extend_from_slice(&node.local_addr().unwrap().port().to_be_bytes());
+                router
+                    .send_to(&response(tid, &nodes), client)
+                    .await
+                    .unwrap();
+
+                let (client, tid) = request(&node, b"get_peers").await;
+                let mut values = b"6:valuesl".to_vec();
+                if packed {
+                    // 128 duplicates, then 129 different addresses. Only
+                    // the first 128 unique addresses may reach the receiver.
+                    values.extend_from_slice(b"1542:");
+                    for port in std::iter::repeat_n(1u16, 128).chain(2..=130) {
+                        values.extend_from_slice(b"\x7f\0\0\x01");
+                        values.extend_from_slice(&port.to_be_bytes());
+                    }
+                } else {
+                    values.extend_from_slice(&b"6:\x7f\0\0\x01\0\0".repeat(MAX_PEERS));
+                    values.extend_from_slice(b"6:\x7f\0\0\x01\0\x01");
+                }
+                values.push(b'e');
+                node.send_to(&response(tid, &values), client).await.unwrap();
+            };
+            let seeds = [seed.as_str()];
+            let lookup = search(
+                Stats::default(),
+                [0; 20],
+                &tx,
+                &seeds,
+                ROUND_TIMEOUT,
+                |_| {},
+            );
+            let (stats, ()) = timeout(Duration::from_secs(4), async {
+                tokio::join!(lookup, remote)
+            })
+            .await
+            .unwrap();
+            assert_eq!((stats.round, stats.replies), (1, 1));
+            let count = if packed { MAX_PEERS } else { 1 };
+            for port in 1..=count {
+                assert_eq!(rx.try_recv().unwrap().port() as usize, port);
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn second_round_keeps_unsent_referrals_alongside_fresh_bootstrap() {
+        let router = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let seed = router.local_addr().unwrap().to_string();
+        let mut nodes = Vec::new();
+        for octet in 2..=10 {
+            nodes.push(
+                UdpSocket::bind((Ipv4Addr::new(127, 0, 0, octet), 0))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let remote = async {
+            let (client, tid) = request(&router, b"find_node").await;
+            let mut referrals = b"5:nodes234:".to_vec();
+            // Keep the eight nearest sockets silent until the round expires.
+            for (i, node) in nodes.iter().enumerate().rev() {
+                referrals.extend_from_slice(&[i as u8; 20]);
+                referrals.extend_from_slice(&[127, 0, 0, i as u8 + 2]);
+                referrals.extend_from_slice(&node.local_addr().unwrap().port().to_be_bytes());
+            }
+            router
+                .send_to(&response(tid, &referrals), client)
+                .await
+                .unwrap();
+            for node in &nodes[..PARALLEL] {
+                request(node, b"get_peers").await;
+            }
+            let (client, tid) = request(&router, b"find_node").await;
+            router
+                .send_to(&response(tid, b"5:nodes0:"), client)
+                .await
+                .unwrap();
+            let last = nodes.last().unwrap();
+            let (client, tid) = request(last, b"get_peers").await;
+            let peers = b"6:valuesl6:\x7f\0\0\x01\x1a\xe1e";
+            last.send_to(&response(tid, peers), client).await.unwrap();
+        };
+        let seeds = [seed.as_str()];
+        let lookup = search(
+            Stats::default(),
+            [0; 20],
+            &tx,
+            &seeds,
+            Duration::from_millis(500),
+            |_| {},
+        );
+        let (stats, ()) = timeout(Duration::from_secs(4), async {
+            tokio::join!(lookup, remote)
+        })
+        .await
+        .unwrap();
+        assert_eq!((stats.round, stats.routers, stats.replies), (2, 2, 1));
+        assert_eq!(rx.try_recv().unwrap().port(), 6881);
     }
 
     // These platforms route the entire loopback block without adding aliases.

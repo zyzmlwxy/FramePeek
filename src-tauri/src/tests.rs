@@ -352,3 +352,44 @@ async fn cancelling_during_fallback_closes_the_retry_socket() {
 
 #[cfg(any(windows, target_os = "linux", target_os = "android"))]
 mod recovery;
+
+#[tokio::test]
+async fn two_silent_size_probes_leave_room_for_a_ready_peer() {
+    async fn wait_for_probe(listener: &TcpListener) -> TcpStream {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut hello = [0; 68];
+        socket.read_exact(&mut hello).await.unwrap();
+        hello[48..].fill(0x55);
+        socket.write_all(&hello).await.unwrap();
+        assert_eq!(frame(&mut socket).await, b"\x14\0d1:md11:ut_metadatai1eee");
+        reply(&mut socket, 0, b"d1:md11:ut_metadatai42eee").await;
+        assert_eq!(
+            frame(&mut socket).await,
+            b"\x14\x2ad8:msg_typei0e5:piecei0ee"
+        );
+        socket
+    }
+    let (ready, link, hash, info) = fixture().await;
+    let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let link = format!(
+        "{link}&x.pe={}&x.pe={}",
+        a.local_addr().unwrap(),
+        b.local_addr().unwrap()
+    );
+    let client = magnet::resolve_with(&link, true, |p| assert!(!p.direct), never_direct, &[]);
+    let remote = async {
+        let (mut a, mut b) = tokio::join!(wait_for_probe(&a), wait_for_probe(&b));
+        // The third peer cannot finish the handshake until both probe
+        // requests are in flight. It should not have to wait for a timeout.
+        serve(&ready, hash, &info, info.len()).await;
+        assert_eq!(a.read(&mut [0; 1]).await.unwrap(), 0);
+        assert_eq!(b.read(&mut [0; 1]).await.unwrap(), 0);
+    };
+    let (result, ()) = timeout(Duration::from_secs(3), async {
+        tokio::join!(client, remote)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap(), info);
+}

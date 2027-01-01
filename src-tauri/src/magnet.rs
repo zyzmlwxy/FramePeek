@@ -10,14 +10,9 @@ use futures_util::{
     StreamExt,
 };
 use serde::Serialize;
-use std::{
-    collections::HashSet,
-    net::SocketAddrV4,
-    sync::{Mutex, OnceLock},
-    time::Duration,
-};
+use std::{collections::HashSet, net::SocketAddrV4, sync::Mutex, time::Duration};
 use tokio::{
-    sync::{mpsc, Semaphore},
+    sync::mpsc,
     time::{sleep_until, timeout, timeout_at, Instant},
 };
 use url::Url;
@@ -26,13 +21,12 @@ const INVALID: &str = "未找到有效的 BT 资源标识，请检查磁力链�
 const V2: &str = "暂不支持纯 BT v2 磁力链接，请改用 .torrent 文件或含 btih 的链接";
 const MAX_PEERS: usize = 128;
 const CONNECTIONS: usize = 8;
-const TRANSFERS: usize = 2;
 const LOOKUP_LIMIT: Duration = Duration::from_secs(60);
 const FALLBACK_LIMIT: Duration = Duration::from_secs(15);
 
 fn new_peer_id() -> [u8; 20] {
     let mut id: [u8; 20] = rand::random();
-    id[..8].copy_from_slice(b"-FP0204-");
+    id[..8].copy_from_slice(b"-FP0205-");
     id
 }
 
@@ -208,8 +202,7 @@ pub(crate) async fn resolve_with(
     let mut stats = discovery::Stats::default();
     let mut seen = HashSet::new();
     let mut candidates = Vec::new();
-    let slots = Semaphore::new(TRANSFERS);
-    let reconnect = OnceLock::new();
+    let budget = peer::Budget::new();
     let status = Mutex::new(Progress {
         phase: "discovering",
         direct: false,
@@ -277,9 +270,9 @@ pub(crate) async fn resolve_with(
                     break 'system;
                 }
                 // Don't interrupt an active metadata transfer to reserve time for fallback.
-                _ = &mut reserve, if !candidates.is_empty() && slots.available_permits() == TRANSFERS => {
+                _ = &mut reserve, if !candidates.is_empty() && budget.idle() => {
                     // A peer may have acquired a slot during this select poll.
-                    if slots.available_permits() == TRANSFERS {
+                    if budget.idle() {
                         diagnosis.system.expired(pending.len());
                         break 'system;
                     }
@@ -309,7 +302,7 @@ pub(crate) async fn resolve_with(
                         p.phase = "connecting";
                         notify(*p);
                     }
-                    pending.push(peer::fetch(PeerRoute::System, addr, hash, peer_id, &slots, &reconnect, report));
+                    pending.push(peer::fetch(PeerRoute::System, addr, hash, peer_id, &budget, report));
                 }
                 Some(result) = pending.next(), if !pending.is_empty() => {
                     match result {
@@ -336,7 +329,7 @@ pub(crate) async fn resolve_with(
     diagnosis.dht_round = last.dht_round;
     diagnosis.dht_replies = last.dht_replies;
     diagnosis.peers = seen.len();
-    diagnosis.reconnect_blocks = reconnect.get().copied();
+    diagnosis.reconnect_blocks = budget.reconnect.get().copied();
     if Instant::now() >= end {
         return Err(diagnosis.failure("解析已达到 60 秒上限，请重试或改用 .torrent 文件。"));
     }
@@ -367,7 +360,7 @@ pub(crate) async fn resolve_with(
             notify(*p);
         }
         let mut retries = stream::iter(candidates)
-            .map(|addr| peer::fetch(route, addr, hash, peer_id, &slots, &reconnect, report))
+            .map(|addr| peer::fetch(route, addr, hash, peer_id, &budget, report))
             .buffer_unordered(CONNECTIONS);
         let retry_end = end.min(Instant::now() + FALLBACK_LIMIT);
         let mut remaining = seen.len();
@@ -385,7 +378,7 @@ pub(crate) async fn resolve_with(
                 }
             }
         }
-        diagnosis.reconnect_blocks = reconnect.get().copied();
+        diagnosis.reconnect_blocks = budget.reconnect.get().copied();
         return Err(diagnosis.failure(format!(
             "发现 {} 个候选分享者，系统路由和直连均未取得校验通过的目录。请稍后重试或改用 .torrent 文件。",
             seen.len()

@@ -6,7 +6,7 @@ use std::{io, net::SocketAddrV4, sync::OnceLock, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    sync::Semaphore,
+    sync::{Semaphore, SemaphorePermit},
     time::{timeout_at, Instant},
 };
 
@@ -18,6 +18,7 @@ const MAX_SIZE: usize = 8 * 1024 * 1024;
 const PIPELINE: usize = 4;
 const MAX_FRAME: usize = 128 * 1024;
 const MAX_OVERHEAD: usize = 256 * 1024;
+const MAX_REJECTIONS: usize = 8;
 const RETRY_AFTER: Duration = Duration::from_secs(4);
 const BLOCK_WAIT: Duration = Duration::from_secs(8);
 
@@ -34,6 +35,7 @@ pub(crate) enum Failure {
     NoMetadata,
     InvalidSize,
     Rejected,
+    BothSeeking,
     ProbeTimeout,
     FirstBlockTimeout,
     TransferStalled,
@@ -56,6 +58,7 @@ impl Failure {
             Self::NoMetadata => "节点未提供元数据扩展",
             Self::InvalidSize => "元数据大小异常",
             Self::Rejected => "节点拒绝元数据请求",
+            Self::BothSeeking => "对方也在请求目录，拒绝了本次请求",
             Self::ProbeTimeout => "大小未知，等待首块超时",
             Self::FirstBlockTimeout => "大小已知，等待首块超时",
             Self::TransferStalled => "已收到部分元数据，后续块超时",
@@ -68,33 +71,55 @@ impl Failure {
 
 type Result<T> = std::result::Result<T, Failure>;
 
+// The same eight outstanding request slots cover both probes and
+// pipelined downloads. Two silent probes must not starve a ready peer.
+const REQUESTS: usize = 2 * PIPELINE;
+const PROBES: usize = 2;
+
+pub(crate) struct Budget {
+    requests: Semaphore,
+    probes: Semaphore,
+    pub reconnect: OnceLock<usize>,
+}
+
+impl Budget {
+    pub fn new() -> Self {
+        Self {
+            requests: Semaphore::new(REQUESTS),
+            probes: Semaphore::new(PROBES),
+            reconnect: OnceLock::new(),
+        }
+    }
+
+    pub fn idle(&self) -> bool {
+        self.requests.available_permits() == REQUESTS && self.probes.available_permits() == PROBES
+    }
+}
+
 pub(crate) async fn fetch(
     route: crate::net::PeerRoute,
     addr: SocketAddrV4,
     hash: [u8; 20],
     peer_id: [u8; 20],
-    slots: &Semaphore,
-    reconnect: &OnceLock<usize>,
+    budget: &Budget,
     mut progress: impl FnMut(usize, usize),
 ) -> Result<Vec<u8>> {
     let mut peer = Peer::open(route, addr, hash, peer_id, None).await?;
-    // Even a single size probe counts as an active metadata transfer.
-    let _permit = slots
-        .acquire()
-        .await
-        .map_err(|_| Failure::ReceiveInterrupted)?;
-    let mut transfer = Transfer::new(peer.size.unwrap_or(0));
+    let mut transfer = Transfer::new(budget);
     let result = peer.download(&mut transfer, PIPELINE, &mut progress).await;
     if let Err(reason) = result {
         // Only an interrupted, negotiated transfer is eligible. There is a
         // single reconnect budget across both routes and all candidates.
-        if reason != Failure::ReceiveInterrupted || reconnect.get().is_some() {
+        if reason != Failure::ReceiveInterrupted || budget.reconnect.get().is_some() {
             return Err(reason);
         }
         let size = peer.size;
         drop(peer);
         tokio::time::sleep(Duration::from_millis(500)).await;
-        reconnect.set(transfer.completed).map_err(|_| reason)?;
+        budget
+            .reconnect
+            .set(transfer.completed)
+            .map_err(|_| reason)?;
         let mut resumed = Peer::open(route, addr, hash, peer_id, size).await?;
         resumed.download(&mut transfer, 1, &mut progress).await?;
     }
@@ -106,21 +131,40 @@ pub(crate) async fn fetch(
 
 // Only fully validated blocks survive a reconnect. The partially read frame,
 // negotiated extension ID and pending requests belong to the old socket.
-struct Transfer {
+struct Transfer<'a> {
+    budget: &'a Budget,
+    reservation: Option<SemaphorePermit<'a>>,
     data: Vec<u8>,
     seen: Vec<bool>,
     received: usize,
     completed: usize,
 }
 
-impl Transfer {
-    fn new(size: usize) -> Self {
+impl<'a> Transfer<'a> {
+    fn new(budget: &'a Budget) -> Self {
         Self {
-            data: vec![0; size],
-            seen: vec![false; size.div_ceil(BLOCK).max(1)],
+            budget,
+            reservation: None,
+            data: Vec::new(),
+            seen: vec![false],
             received: 0,
             completed: 0,
         }
+    }
+
+    async fn reserve(&mut self, size: usize) -> Result<()> {
+        if self.reservation.is_none() {
+            let permit = self
+                .budget
+                .requests
+                .acquire_many(PIPELINE as u32)
+                .await
+                .map_err(|_| Failure::ReceiveInterrupted)?;
+            self.reservation = Some(permit);
+            self.data.resize(size, 0);
+            self.seen.resize(size.div_ceil(BLOCK), false);
+        }
+        Ok(())
     }
 }
 
@@ -138,6 +182,7 @@ struct Peer {
     updates_left: u8,
     wire_budget: usize,
     retry: Retry,
+    rejections: usize,
 }
 
 impl Peer {
@@ -169,6 +214,7 @@ impl Peer {
             updates_left: 2,
             wire_budget: MAX_OVERHEAD + BLOCK,
             retry: Retry::Available,
+            rejections: 0,
         };
         timeout_at(deadline, peer.handshake(&hash, &peer_id))
             .await
@@ -317,28 +363,33 @@ impl Peer {
 
     async fn download(
         &mut self,
-        transfer: &mut Transfer,
+        transfer: &mut Transfer<'_>,
         window: usize,
         progress: &mut impl FnMut(usize, usize),
     ) -> Result<()> {
-        // If we still have no size, the one-entry bitmap allows only block 0.
-        if transfer.data.is_empty() {
-            if let Some(size) = self.size {
-                *transfer = Transfer::new(size);
-            }
+        let mut probe = None;
+        if let Some(size) = self.size {
+            transfer.reserve(size).await?;
+        } else {
+            let budget = transfer.budget;
+            let admission = budget
+                .probes
+                .acquire()
+                .await
+                .map_err(|_| Failure::ReceiveInterrupted)?;
+            let request = budget
+                .requests
+                .acquire()
+                .await
+                .map_err(|_| Failure::ReceiveInterrupted)?;
+            probe = Some((admission, request));
         }
-        let Transfer {
-            data,
-            seen,
-            received,
-            completed,
-        } = transfer;
         let (mut next, mut outstanding) = (0, 0);
-        progress(*received, data.len());
+        progress(transfer.received, transfer.data.len());
         let mut last_progress = Instant::now();
-        while *completed < seen.len() {
-            while next < seen.len() && outstanding < window {
-                if !seen[next] {
+        while transfer.completed < transfer.seen.len() {
+            while next < transfer.seen.len() && outstanding < window {
+                if !transfer.seen[next] {
                     self.request(next).await?;
                     outstanding += 1;
                 }
@@ -347,7 +398,7 @@ impl Peer {
             // A peer gets one extra request, for the oldest outstanding
             // block only. Keep the same deadline across control messages.
             let retry = if self.retry == Retry::Available {
-                let missing = seen[..next]
+                let missing = transfer.seen[..next]
                     .iter()
                     .position(|done| !done)
                     .ok_or(Failure::InvalidData)?;
@@ -358,24 +409,50 @@ impl Peer {
             let deadline = retry.map_or(last_progress, |(at, _)| at) + BLOCK_WAIT;
             let packet = timeout_at(deadline, self.read_extended(OUR_METADATA_ID, retry))
                 .await
-                .map_err(|_| match (*completed, self.size) {
+                .map_err(|_| match (transfer.completed, self.size) {
                     (0, None) => Failure::ProbeTimeout,
                     (0, Some(_)) => Failure::FirstBlockTimeout,
                     _ => Failure::TransferStalled,
                 })??;
             let (header, block) =
                 bencode::prefix(&packet[2..]).map_err(|_| Failure::InvalidData)?;
+            let kind = header
+                .get(b"msg_type")
+                .and_then(Value::int)
+                .ok_or(Failure::InvalidData)?;
+            // BEP 9 reserves other message types for future extensions.
+            // Skipping a frame never restarts the progress deadline.
+            if kind > 2 {
+                continue;
+            }
             let index = header
                 .get(b"piece")
                 .and_then(Value::int)
                 .and_then(|n| usize::try_from(n).ok())
                 .ok_or(Failure::InvalidData)?;
+            // Both sides may be looking for metadata. Requests from the peer
+            // have their own block numbers, unrelated to our pending requests.
+            if kind == 0 {
+                if !block.is_empty()
+                    || index >= MAX_SIZE.div_ceil(BLOCK)
+                    || self.rejections >= MAX_REJECTIONS
+                {
+                    return Err(Failure::InvalidData);
+                }
+                self.rejections += 1;
+                let reject = format!("d8:msg_typei2e5:piecei{index}ee");
+                self.send(self.remote_id, reject.as_bytes())
+                    .await
+                    .map_err(|_| Failure::ReceiveInterrupted)?;
+                continue;
+            }
             if index >= next {
                 return Err(Failure::InvalidData);
             }
-            match header.get(b"msg_type").and_then(Value::int) {
-                Some(1) => {}
-                Some(2) if block.is_empty() => return Err(Failure::Rejected),
+            match kind {
+                1 => {}
+                2 if block.is_empty() && self.rejections > 0 => return Err(Failure::BothSeeking),
+                2 if block.is_empty() => return Err(Failure::Rejected),
                 _ => return Err(Failure::InvalidData),
             }
             let size = self.accept_size(header.get(b"total_size").ok_or(Failure::InvalidSize)?)?;
@@ -384,28 +461,30 @@ impl Peer {
             if block.len() != end - start {
                 return Err(Failure::InvalidData);
             }
-            if seen[index] {
+            if transfer.seen[index] {
                 // One late copy is possible after a retry. Charge it to the
                 // wire budget and never count it as fresh progress.
-                if self.retry != Retry::Sent(index) || block != &data[start..end] {
+                if self.retry != Retry::Sent(index) || block != &transfer.data[start..end] {
                     return Err(Failure::InvalidData);
                 }
                 self.retry = Retry::DuplicateSeen;
                 continue;
             }
-            if data.is_empty() {
-                data.resize(size, 0);
-                seen.resize(size.div_ceil(BLOCK), false);
+            if transfer.data.is_empty() {
+                // Release the single request before waiting for a full window.
+                // Otherwise simultaneous promotions could deadlock.
+                drop(probe.take());
+                transfer.reserve(size).await?;
                 progress(0, size);
             }
-            data[start..end].copy_from_slice(block);
+            transfer.data[start..end].copy_from_slice(block);
             self.wire_budget += block.len();
-            seen[index] = true;
-            *received += block.len();
-            *completed += 1;
+            transfer.seen[index] = true;
+            transfer.received += block.len();
+            transfer.completed += 1;
             outstanding -= 1;
             last_progress = Instant::now();
-            progress(*received, size);
+            progress(transfer.received, size);
         }
         Ok(())
     }

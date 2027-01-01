@@ -22,15 +22,13 @@ async fn exchange(info: &[u8], reply: impl AsyncFnOnce(&mut TcpStream)) -> Resul
         reply(&mut socket).await;
         assert_eq!(socket.read(&mut [0; 1]).await.unwrap(), 0);
     };
-    let slots = Semaphore::new(1);
-    let reconnect = OnceLock::new();
+    let budget = Budget::new();
     let client = fetch(
         PeerRoute::System,
         addr,
         Sha1::digest(info).into(),
         [1; 20],
-        &slots,
-        &reconnect,
+        &budget,
         |_, _| {},
     );
     let ((), result) = timeout(Duration::from_secs(16), async {
@@ -313,4 +311,83 @@ async fn no_progress_expires_after_one_retry_and_identifies_the_waiting_stage() 
     assert_eq!(probe, Err(Failure::ProbeTimeout));
     assert_eq!(first, Err(Failure::FirstBlockTimeout));
     assert_eq!(later, Err(Failure::TransferStalled));
+}
+
+#[tokio::test]
+async fn crossed_requests_are_rejected_with_the_current_remote_id() {
+    let info = b"d6:lengthi1e4:name1:ae";
+    let result = exchange(info, async |s| {
+        probe(s).await;
+        // Our sole outstanding request is for block 0. The other direction
+        // uses its own block numbers and the peer's current extension ID.
+        send(s, 1, b"d8:msg_typei0e5:piecei511ee").await;
+        expect(s, 42, b"d8:msg_typei2e5:piecei511ee").await;
+        send(s, 1, b"d8:msg_typei3e5:piecei0ee").await;
+        send(s, 0, b"d1:md11:ut_metadatai43eee").await;
+        send(s, 1, b"d8:msg_typei0e5:piecei0ee").await;
+        expect(s, 43, b"d8:msg_typei2e5:piecei0ee").await;
+        block(s, info, 0).await;
+    })
+    .await;
+    assert_eq!(result.unwrap(), info);
+}
+
+#[tokio::test]
+async fn unknown_metadata_message_does_not_consume_a_pending_request() {
+    let info = b"d6:lengthi1e4:name1:ae";
+    let result = exchange(info, async |s| {
+        probe(s).await;
+        send(s, 1, b"d8:msg_typei99e5:piecei0ee").await;
+        block(s, info, 0).await;
+    })
+    .await;
+    assert_eq!(result.unwrap(), info);
+}
+
+#[tokio::test]
+async fn incoming_request_limit_is_shared_across_metadata_blocks() {
+    let info = vec![0x55; BLOCK + 1];
+    let result = exchange(&info, async |s| {
+        probe(s).await;
+        for i in 0..8 {
+            if i == 4 {
+                block(s, &info, 0).await;
+                expect(s, 42, b"d8:msg_typei0e5:piecei1ee").await;
+            }
+            send(s, 1, b"d8:msg_typei0e5:piecei0ee").await;
+            expect(s, 42, b"d8:msg_typei2e5:piecei0ee").await;
+        }
+        // Even with block 0 already buffered, no metadata may be uploaded.
+        send(s, 1, b"d8:msg_typei0e5:piecei0ee").await;
+    })
+    .await;
+    assert_eq!(result, Err(Failure::InvalidData));
+}
+
+#[tokio::test]
+async fn malformed_incoming_requests_close_without_sending_a_reply() {
+    for request in [
+        b"d8:msg_typei0e5:piecei0eex".as_slice(),
+        b"d8:msg_typei0e5:piecei512ee",
+        b"d8:msg_typei0e5:piecei-1ee",
+    ] {
+        let result = exchange(b"", async |s| {
+            probe(s).await;
+            send(s, 1, request).await;
+        })
+        .await;
+        assert_eq!(result, Err(Failure::InvalidData));
+    }
+}
+
+#[tokio::test]
+async fn both_sides_seeking_metadata_is_distinct_from_a_corrupt_response() {
+    let result = exchange(b"", async |s| {
+        probe(s).await;
+        send(s, 1, b"d8:msg_typei0e5:piecei0ee").await;
+        expect(s, 42, b"d8:msg_typei2e5:piecei0ee").await;
+        send(s, 1, b"d8:msg_typei2e5:piecei0ee").await;
+    })
+    .await;
+    assert_eq!(result, Err(Failure::BothSeeking));
 }
