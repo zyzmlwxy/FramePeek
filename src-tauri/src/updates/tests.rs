@@ -23,6 +23,7 @@ fn latest() -> Value {
 fn select(data: &Value, platform: &'static str) -> Result<(Check, Option<Asset>)> {
     release::select(
         platform,
+        Track::Stable,
         StatusCode::OK,
         &serde_json::to_vec(data).unwrap(),
         "0.2.9",
@@ -63,7 +64,15 @@ fn selects_newer_stable_package_for_this_device() {
 
 #[test]
 fn distinguishes_unpublished_current_and_invalid_replies() {
-    let not_found = |data: &[u8]| release::select("android", StatusCode::NOT_FOUND, data, "0.2.9");
+    let not_found = |data: &[u8]| {
+        release::select(
+            "android",
+            Track::Stable,
+            StatusCode::NOT_FOUND,
+            data,
+            "0.2.9",
+        )
+    };
     let (check, file) = not_found(br#"{"message":"Not Found"}"#).unwrap();
     assert_eq!(check.status, "unpublished");
     assert!(file.is_none());
@@ -126,6 +135,125 @@ fn only_allows_https_github_asset_redirects() {
         "//github.com/",
     ] {
         assert!(release::github_redirect(url).is_err());
+    }
+}
+
+fn beta(version: &str) -> Value {
+    let mut data = latest();
+    data["prerelease"] = json!(true);
+    data["tag_name"] = json!(format!("v{version}-beta"));
+    for asset in data["assets"].as_array_mut().unwrap() {
+        let name = asset["name"].as_str().unwrap().replace("0.2.10", version);
+        asset["browser_download_url"] = json!(format!(
+            "https://github.com/zyzmlwxy/FramePeek/releases/download/v{version}-beta/{name}"
+        ));
+        asset["name"] = json!(name);
+    }
+    data
+}
+
+fn check_beta(list: Value, platform: &'static str) -> Result<(Check, Option<Asset>)> {
+    release::select(
+        platform,
+        Track::Beta,
+        StatusCode::OK,
+        &serde_json::to_vec(&list).unwrap(),
+        "0.2.9",
+    )
+}
+
+#[test]
+fn beta_uses_highest_numeric_version_and_exact_platform_tag() {
+    let mut draft = beta("2.0.0");
+    draft["draft"] = json!(true);
+    let list = json!([
+        beta("0.2.8"),
+        draft,
+        beta("0.2.11"),
+        latest(),
+        beta("0.2.10")
+    ]);
+    for (platform, suffix) in [("android", APK), ("windows", "windows-x64.exe")] {
+        let (check, asset) = check_beta(list.clone(), platform).unwrap();
+        assert_eq!(check.status, "available");
+        assert_eq!(check.version.as_deref(), Some("0.2.11"));
+        let asset = asset.unwrap();
+        let base = "https://github.com/zyzmlwxy/FramePeek/releases/download/v0.2.11-beta";
+        assert_eq!(asset.url(), format!("{base}/FramePeek-v0.2.11-{suffix}"));
+        assert!(asset.matches(Track::Beta, "0.2.11"));
+        assert!(!asset.matches(Track::Stable, "0.2.11"));
+        assert!(!asset.matches(Track::Beta, "0.2.10"));
+        assert!(!asset.ready);
+    }
+    assert!(!asset().matches(Track::Beta, "0.2.10"));
+}
+
+#[test]
+fn beta_requires_both_the_prerelease_flag_and_a_canonical_beta_tag() {
+    let mut wrong = beta("1.0.0");
+    wrong["prerelease"] = json!(false);
+    let mut list = vec![latest(), wrong];
+    for tag in [
+        "v1.0.0",
+        "v1.0.0-rc",
+        "v1.0.0-beta.1",
+        "v1.0.0+x-beta",
+        "v1.0.0/other-beta",
+        "1.0.0-beta",
+    ] {
+        let mut bad = beta("1.0.0");
+        bad["tag_name"] = json!(tag);
+        list.push(bad);
+    }
+    for data in [json!(list), json!([])] {
+        let (check, asset) = check_beta(data, "android").unwrap();
+        assert_eq!(check.status, "unpublished");
+        assert!(asset.is_none());
+    }
+    assert!(select(&beta("1.0.0"), "android").is_err());
+    assert!(check_beta(latest(), "android").is_err());
+    assert!(serde_json::from_str::<Track>(r#""nightly""#).is_err());
+    assert_eq!(
+        serde_json::from_str::<Track>(r#""beta""#).unwrap(),
+        Track::Beta
+    );
+    assert_eq!(
+        serde_json::from_str::<Track>(r#""stable""#).unwrap(),
+        Track::Stable
+    );
+}
+
+#[test]
+fn beta_does_not_downgrade_or_cross_channels_or_reuse_an_older_asset() {
+    for version in ["0.2.9", "0.2.8"] {
+        let (check, asset) = check_beta(json!([beta(version)]), "android").unwrap();
+        assert_eq!(check.status, "current");
+        assert!(asset.is_none());
+    }
+    let mut newest = beta("0.2.11");
+    newest["assets"][0]["name"] = json!("FramePeek-v0.2.11-android-arm64.apk");
+    let (check, asset) = check_beta(json!([newest, beta("0.2.10")]), "android").unwrap();
+    assert_eq!(check.status, "missing");
+    assert!(asset.is_none());
+    for (field, value) in [
+        (
+            "browser_download_url",
+            latest()["assets"][0]["browser_download_url"].clone(),
+        ),
+        ("digest", Value::Null),
+        ("state", json!("pending")),
+        ("size", json!(MAX_BYTES + 1)),
+    ] {
+        let mut bad = beta("0.2.10");
+        bad["assets"][0][field] = value;
+        assert!(check_beta(json!([bad]), "android").is_err());
+    }
+}
+
+#[tokio::test]
+async fn both_channels_are_offline_for_local_tests() {
+    for channel in [Track::Stable, Track::Beta] {
+        assert!(release::latest(channel).await.is_err());
     }
 }
 

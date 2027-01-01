@@ -33,11 +33,16 @@ Windows 10/11 x64 和 Android ARM64 共用 Vue 3 界面与 Rust 后端。Tauri 2
 
 ## 应用更新
 
-`src/UpdatePanel.vue` 在设置中提供检查、下载、安装三个独立操作。`src-tauri/src/updates.rs` 串行处理操作并持有选中的发布包。前端不能指定下载地址、摘要值、文件名或安装路径，更新请求不携带资源查询信息。
+`src/UpdatePanel.vue` 在设置中提供两个手动检查入口。检查、下载、安装均需用户主动触发。`src-tauri/src/updates.rs` 串行处理操作并持有选中的发布包。前端不能指定下载地址、摘要值、文件名或安装路径，更新请求不携带资源查询信息。
 
-1. `check_update` 由 `updates/release.rs` 访问固定的 [GitHub 最新正式 Release 接口](https://api.github.com/repos/zyzmlwxy/FramePeek/releases/latest)，限时 15 秒，响应上限 512 KiB。仅接受高于当前版本的稳定标签和[匹配平台的附件](DEVELOPMENT.md#更新包要求)。无正式发布、已是最新和缺少附件分别提示。
-2. `download_update` 从项目的 HTTPS Release 地址下载，最多允许一次跳转至代码列明的 GitHub 附件域名。通过 IPC 通道报告进度。检查或下载时可按请求 ID 调用 `cancel_update`。下载写入应用缓存下的 `updates/download-<进程号>.part`，上限 128 MiB。取消或失败时尝试删除临时文件。字节数和 SHA-256 均与 GitHub API 一致后才改名。
-3. `install_update` 只接受本次已通过校验的版本，重新检查文件类型、大小和摘要后进入平台安装流程。
+| 入口 | 渠道 | GitHub 接口与筛选规则 |
+| --- | --- | --- |
+| 检查更新 | `stable` | [最新正式版](https://api.github.com/repos/zyzmlwxy/FramePeek/releases/latest)，只接受非草稿、非预发布的 `vX.Y.Z` |
+| 检查测试版 | `beta` | [发布列表](https://api.github.com/repos/zyzmlwxy/FramePeek/releases?per_page=30)，从首页至多 30 条记录中筛选非草稿、标记为预发布且标签为 `vX.Y.Z-beta` 的条目，选择数字版本最高的一条 |
+
+1. `check_update` 由 `updates/release.rs` 按渠道检查，限时 15 秒，响应上限 512 KiB。比较数字版本 `X.Y.Z`，只允许升级到更高版本。所选渠道无发布、没有更高版本、缺少[匹配平台的附件](DEVELOPMENT.md#更新包要求)分别提示。最新包缺失或未通过校验时不回退到旧包。重新检查会清除上次选择。
+2. `download_update` 核对渠道和版本，从项目的 HTTPS Release 地址下载，最多允许一次跳转至代码列明的 GitHub 附件域名。通过 IPC 通道报告进度。检查或下载时可按请求 ID 调用 `cancel_update`。下载写入应用缓存下的 `updates/download-<进程号>.part`，上限 128 MiB。取消或失败时尝试删除临时文件。字节数和 SHA-256 均与 GitHub API 一致后才改名。
+3. `install_update` 只接受本次已通过校验且渠道、版本均匹配的包，重新检查文件类型、大小和摘要后进入平台安装流程。
 
 | 平台 | 安装流程 |
 | --- | --- |

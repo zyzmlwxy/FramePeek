@@ -758,7 +758,7 @@ dependencies = [
 
 [[package]]
 name = "framepeek"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "data-encoding",
  "imagesize",

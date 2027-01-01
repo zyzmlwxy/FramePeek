@@ -1,6 +1,6 @@
 # FramePeek · 帧览
 
-**v0.2.10（未发布）** 帧览在 Windows 和 Android 上通过 [whatslink.info](https://whatslink.info/) 查询磁力链接的资源摘要。应用内显示名称、总大小、文件数量和类型，默认预览服务提供的首张截图。服务不提供逐文件目录，帧览也不连接 BT 节点、读取或上传种子文件。
+**v0.2.11（未发布）** 帧览在 Windows 和 Android 上通过 [whatslink.info](https://whatslink.info/) 查询磁力链接的资源摘要。应用内显示名称、总大小、文件数量和类型，默认预览服务提供的首张截图。服务不提供逐文件目录，帧览也不连接 BT 节点、读取或上传种子文件。
 
 ## 查询摘要和查看截图
 
@@ -30,27 +30,36 @@
 
 ## 获取试用版
 
-登录 GitHub，打开 [FramePeek CI](https://github.com/zyzmlwxy/FramePeek/actions/workflows/ci.yml)，选择对应提交的成功运行，在页面底部的 **Artifacts** 下载并解压。请核对分支和提交，只运行可信来源的构建。产物保留 14 天，不会自动发布 Release。
+应用内更新使用[本项目的 GitHub Releases](https://github.com/zyzmlwxy/FramePeek/releases)。首次安装或从 v0.2.10 及更早版本启用测试版更新，需要手动安装带「检查测试版」入口的客户端。**Android 用户如需连续覆盖安装，请选择与已装测试包签名一致的 APK。**
+
+如需验证某次构建，可登录 GitHub，打开 [FramePeek CI](https://github.com/zyzmlwxy/FramePeek/actions/workflows/ci.yml)，在对应提交的成功运行底部找到 **Artifacts**，下载并解压。请核对分支和提交，只运行可信来源的构建。产物保留 14 天，不会自动进入应用更新渠道。
 
 | 产物 | 使用方式 |
 | --- | --- |
-| `FramePeek-v0.2.10-windows-x64.exe` | 在 Windows 10/11 x64 直接运行，系统需要 [WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/) |
-| `FramePeek-v0.2.10-android-arm64-debug.apk` | 仅供 ARM64 设备调试。不同 Actions 运行使用的临时签名不同，无法相互覆盖安装 |
-| `FramePeek-v0.2.10-offline.html` | 单独保存并用浏览器打开，仅体验内置示例 |
+| `FramePeek-v0.2.11-windows-x64.exe` | 在 Windows 10/11 x64 直接运行，系统需要 [WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/) |
+| `FramePeek-v0.2.11-android-arm64-debug.apk` | 仅供 ARM64 设备调试。不同 Actions 运行使用的临时签名不同，无法相互覆盖安装 |
+| `FramePeek-v0.2.11-offline.html` | 单独保存并用浏览器打开，仅体验内置示例 |
 
 ## 在客户端更新
 
-打开「设置 → 应用更新」，点击「检查更新」。帧览只查询本项目在 GitHub 上公开的最新正式 Release。**仓库目前还没有正式 Release**，试用版请从上方 Actions 获取。v0.2.8 及更早版本需要手动安装。
+打开「设置 → 应用更新」，按需选择渠道。每次都需手动检查。
 
-发现新版后，确认版本和大小，点击「下载更新」。检查和下载都可取消。帧览只在你主动操作时访问 GitHub，GitHub 可见出口 IP 和应用版本，不会收到磁力链接或资源标识。更新包上限 128 MiB，通过大小和 SHA-256 校验后才可安装。
+| 渠道 | 检查和下载 | Android | Windows |
+| --- | --- | --- | --- |
+| 测试版 | 检查测试版 → 下载测试版 | 安装测试版 | 安装测试版并重启 |
+| 正式版 | 检查更新 → 下载更新 | 安装更新 | 安装并重启 |
 
-- **Android** 点击「安装更新」。如系统要求允许帧览安装应用，可授权后返回再点一次，最后在系统安装界面确认。包名、版本或签名不匹配时帧览会停止安装。
-- **Windows** 将便携 EXE 放在自己可写的目录，点击「安装并重启」。帧览会保留原文件名，在同目录的 `FramePeek-backup-*` 文件夹备份旧版。若替换或启动失败，帧览会尝试恢复。需要手动恢复时，关闭帧览，将备份中的 `previous.exe` 复制回原目录并还原文件名。
+测试版可能不稳定。**两个渠道都只安装更高版本**，从测试版切回正式版需等待版本号更高的正式包。同版本不能互换，也不会自动降级。若所选渠道尚无公开版本，或缺少当前平台的安装包，帧览会提示原因。
+
+确认渠道、版本和大小后再下载。检查和下载都可取消。更新包上限 128 MiB，通过大小和 SHA-256 校验后才可安装。仅在手动检查和下载时访问 GitHub，GitHub 可见出口 IP 和应用版本，不会收到磁力链接或资源标识。
+
+- **Android** 如系统要求允许帧览安装应用，可授权后返回再点一次安装，最后在系统安装界面确认。包名、版本或签名不匹配时帧览会停止安装。
+- **Windows** 请将便携 EXE 放在自己可写的目录。帧览会保留原文件名，在同目录的 `FramePeek-backup-*` 文件夹备份旧版。若替换或启动失败，帧览会尝试恢复。需要手动恢复时，关闭帧览，将备份中的 `previous.exe` 复制回原目录并还原文件名。
 
 <details>
 <summary>查看手机端的截图授权和应用更新入口（合成数据）</summary>
 
-<img src="docs/mobile-consent.png" alt="首次访问 whatslink.link 时的授权提示" width="320"> <img src="docs/mobile-settings.png" alt="设置中的检查更新按钮" width="320">
+<img src="docs/mobile-consent.png" alt="首次访问 whatslink.link 时的授权提示" width="320"> <img src="docs/mobile-settings.png" alt="设置中的应用更新入口" width="320">
 
 </details>
 

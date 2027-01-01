@@ -1,4 +1,4 @@
-//! User-initiated updates from the project's latest stable GitHub Release.
+//! User-initiated updates from this project's stable and beta GitHub Releases.
 //! The WebView cannot choose URLs, file names, hashes, or installation paths.
 #[cfg(target_os = "android")]
 mod android;
@@ -6,7 +6,7 @@ mod release;
 #[cfg(target_os = "windows")]
 mod windows;
 
-use release::{Asset, Check};
+use release::{Asset, Check, Track};
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
@@ -61,10 +61,14 @@ impl Updater {
 }
 
 #[tauri::command]
-pub(crate) async fn check_update(id: u32, updater: tauri::State<'_, Updater>) -> Result<Check> {
+pub(crate) async fn check_update(
+    id: u32,
+    channel: Track,
+    updater: tauri::State<'_, Updater>,
+) -> Result<Check> {
     let mut selected = updater.selected.try_lock().map_err(|_| BUSY)?;
     *selected = None;
-    let (check, asset) = updater.run(id, release::latest()).await?;
+    let (check, asset) = updater.run(id, release::latest(channel)).await?;
     *selected = asset;
     Ok(check)
 }
@@ -88,12 +92,13 @@ pub(crate) async fn download_update(
     updater: tauri::State<'_, Updater>,
     id: u32,
     version: String,
+    channel: Track,
     on_progress: Channel<u64>,
 ) -> Result<()> {
     let mut selected = updater.selected.try_lock().map_err(|_| BUSY)?;
     let asset = selected
         .as_mut()
-        .filter(|a| a.version == version)
+        .filter(|a| a.matches(channel, &version))
         .ok_or(EXPIRED)?;
     asset.ready = false;
     let dir = directory(&app)?;
@@ -208,11 +213,12 @@ pub(crate) async fn install_update(
     app: tauri::AppHandle,
     updater: tauri::State<'_, Updater>,
     version: String,
+    channel: Track,
 ) -> Result<&'static str> {
     let selected = updater.selected.try_lock().map_err(|_| BUSY)?;
     let asset = selected
         .as_ref()
-        .filter(|a| a.ready && a.version == version)
+        .filter(|a| a.ready && a.matches(channel, &version))
         .ok_or(EXPIRED)?;
     let path = directory(&app)?.join(&asset.name);
     verify(&path, asset).await?;

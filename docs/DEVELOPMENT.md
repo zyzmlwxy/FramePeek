@@ -58,17 +58,23 @@ find src-tauri/gen/android/app/build/outputs/apk -name '*-debug.apk' -type f
 
 [FramePeek CI](../.github/workflows/ci.yml) 在向 `main` 提交 PR、更新 PR 和推送到 `main` 时运行。同一 PR 的新提交会取消旧运行。工作流进入默认分支后，可从 [Actions](https://github.com/zyzmlwxy/FramePeek/actions) 选择 **FramePeek CI → Run workflow** 和待验证分支。
 
-四个任务并行运行。前端任务检查版本一致性、类型、单测、两种网页构建与离线交互。Linux 检查 Rust 格式、Clippy 和回环 HTTP 测试。Windows 额外运行平台单测并检查 x64 PE，Android 自动初始化工程并校验 APK。只读仓库内容，缓存 pnpm、Cargo 和 Gradle 依赖。每个构建任务只上传该平台的单个文件，下载方式见 [README](../README.md#获取试用版)。验证通过后按 PR 流程审查合并，正式发布需单独确认。
+四个任务并行运行。前端任务检查版本一致性、类型、单测、两种网页构建与离线交互。Linux 检查 Rust 格式、Clippy 和回环 HTTP 测试。Windows 额外运行平台单测并检查 x64 PE，Android 自动初始化工程并校验 APK。只读仓库内容，缓存 pnpm、Cargo 和 Gradle 依赖。每个构建任务只上传该平台的单个文件，下载方式见 [README](../README.md#获取试用版)。验证通过后按 PR 流程审查合并。
 
 ## 更新包要求
 
-CI 只上传 Actions Artifacts，不创建 Release。客户端只读取本仓库公开的最新正式 Release。若获得发布授权，使用稳定版标签 `vX.Y.Z`，与前端、Cargo、Tauri 和附件中的版本一致。附件直接上传单个文件，大小为 1 字节到 128 MiB。
+CI 只上传 Actions Artifacts，不创建 Release。维护者可按[项目约定](../AGENTS.md)手动预发布测试版。正式发布须单独确认。更新使用本仓库的 GitHub Releases，草稿对两个渠道均无效。
+
+- **测试版** 使用 `vX.Y.Z-beta` 标签，在 GitHub 中标记为预发布（Pre-release）。
+- **正式版** 使用 `vX.Y.Z` 标签，不勾选预发布。
+
+只有测试版的 Git 标签带 `-beta`。前端、Cargo、Tauri、Android 的 `versionName` 和附件名统一使用数字版本 `X.Y.Z`。每次发布需递增版本，包括从测试版转为正式版。例如，测试版 `v0.3.1-beta` 的用户可以升级到 `v0.3.2`，不能覆盖安装 `v0.3.1`。附件直接上传单个文件，大小为 1 字节到 128 MiB。
 
 | 平台 | 固定附件名 |
 | --- | --- |
-| Windows x64 | `FramePeek-vX.Y.Z-windows-x64.exe` |
-| Android ARM64 | 优先 `FramePeek-vX.Y.Z-android-arm64.apk`，该文件名不存在时才查找 `FramePeek-vX.Y.Z-android-arm64-debug.apk` |
+| Windows x64，两个渠道 | `FramePeek-vX.Y.Z-windows-x64.exe` |
+| Android ARM64，测试版 | `FramePeek-vX.Y.Z-android-arm64-debug.apk` |
+| Android ARM64，正式版 | 优先 `FramePeek-vX.Y.Z-android-arm64.apk`，该文件名不存在时才查找 `FramePeek-vX.Y.Z-android-arm64-debug.apk` |
 
 GitHub API 必须返回上传完成的附件、匹配的下载地址、准确字节数和形如 `sha256:…` 的 `digest`。摘要可检查下载完整性，不能独立验证发布者身份。Windows 更新依赖 GitHub 仓库及发布权限安全。
 
-Android 覆盖更新要求同包名、签名一致且版本号递增。Actions 每次使用临时调试签名，跨次构建的 APK 无法相互覆盖。正式分发前需确定长期签名方案，并为正式构建加入与调试包等效的安装桥接和权限配置。密钥不得入库。
+Android 覆盖更新要求同包名、同签名且 `versionCode` 递增。测试版要沿用同一签名密钥，上传前执行 `bash scripts/verify-beta-apk.sh 已信任的旧版.apk FramePeek-vX.Y.Z-android-arm64-debug.apk`，检查证书集合、包名、架构以及递增的版本名和版本号。Actions 每次使用临时调试签名，不能直接拿来给已有测试用户升级。正式分发前需确定长期签名方案，并为正式构建加入与调试包等效的安装桥接和权限配置。密钥不得入库。

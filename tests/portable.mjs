@@ -224,6 +224,7 @@ for (const [device, viewport] of [['桌面', desktop], ['手机', phone]]) {
     assert.equal(await gallery(page).count(), 0)
     await button(page, '设置').click()
     assert.equal(await button(page, '检查更新').count(), 0)
+    assert.equal(await button(page, '检查测试版').count(), 0)
     await button(page, '完成').click()
     await checkNoFileImport(page)
     await button(page, '50%').click()
@@ -511,40 +512,61 @@ const available = { status: 'available', platform: 'android', version: '1.2.3', 
 
 test('只手动检查更新，区分未发布、已最新、缺少安装包和网络失败', async (t) => {
   const page = await openPage(t, phone, mockNative)
+  const saved = await storage(page)
   await input(page).fill(magnet)
   await button(page, '设置').click()
   const dialog = page.getByRole('dialog')
   assert.match(await dialog.innerText(), /当前版本 v\d+\.\d+\.\d+/)
   assert.match(await dialog.innerText(), /GitHub/)
   assert.deepEqual(await calls(page), [])
-  for (const [status, text] of [
-    ['unpublished', '暂无正式发布'],
-    ['current', '已是最新版本'],
-    ['missing', '尚未提供适用于本设备的安装包'],
+  const expected = []
+  for (const [status, channel, text] of [
+    ['unpublished', 'stable', '暂无正式发布'],
+    ['current', 'stable', '已是最新版本'],
+    ['missing', 'stable', '新版本尚未提供适用于本设备的安装包'],
+    ['unpublished', 'beta', '暂无测试版'],
+    ['current', 'beta', '没有比当前版本更新的测试版'],
+    ['missing', 'beta', '新测试版尚未提供适用于本设备的安装包'],
   ]) {
-    await button(page, '检查更新').click()
+    await button(page, channel === 'beta' ? '检查测试版' : '检查更新').click()
+    expected.push({ command: 'check_update', channel, id: expected.length + 1 })
     await page.evaluate((status) => window.update.finish({ status }), status)
     await dialog.getByText(text).waitFor()
     assert.equal(await button(page, '下载更新').count(), 0)
+    assert.equal(await button(page, '下载测试版').count(), 0)
   }
   await button(page, '检查更新').click()
+  expected.push({ command: 'check_update', channel: 'stable', id: expected.length + 1 })
   await page.evaluate(() => window.update.reject('无法连接 GitHub'))
   await dialog.getByRole('alert').filter({ hasText: '无法连接 GitHub' }).waitFor()
-  assert.deepEqual(await calls(page), [1, 2, 3, 4].map((id) => ({ command: 'check_update', id })))
+  assert.deepEqual(await calls(page), expected)
+  assert.deepEqual(await storage(page), saved)
 })
 
-for (const [platform, viewport] of [['android', { width: 320, height: 480 }], ['windows', desktop]]) {
-  test(`${platform} 更新需主动下载并安装，关闭设置后保留进度和校验状态`, async (t) => {
+for (const [platform, channel] of [
+  ['android', 'stable'], ['android', 'beta'], ['windows', 'stable'], ['windows', 'beta'],
+]) {
+  const beta = channel === 'beta'
+  const label = beta ? '测试版' : '正式版'
+  const viewport = platform === 'android' ? { width: 320, height: 480 } : desktop
+  test(`${platform} ${label}需主动下载并安装，关闭设置后保留进度和校验状态`, async (t) => {
     const page = await openPage(t, viewport, mockNative)
     await button(page, '设置').click()
     const dialog = page.getByRole('dialog')
-    await button(page, '检查更新').click()
+    await button(page, beta ? '检查测试版' : '检查更新').click()
     await page.evaluate((data) => window.update.finish(data), { ...available, platform })
-    await dialog.getByText('新版本 v1.2.3').waitFor()
+    await dialog.getByText(label + ' v1.2.3').waitFor()
     assert.match(await dialog.innerText(), /4 MB/)
+    if (beta) {
+      assert.match(await dialog.innerText(), /测试版可能不稳定/)
+      if (platform === 'android') assert.match(await dialog.innerText(), /签名一致/)
+    }
+    assert.ok(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth))
     assert.equal((await calls(page)).length, 1)
 
-    await button(page, '下载更新').click()
+    await button(page, beta ? '下载测试版' : '下载更新').click()
+    assert.equal(await button(page, '检查更新').count(), 0)
+    assert.equal(await button(page, '检查测试版').count(), 0)
     await page.evaluate(() => window.download.progress(1024 * 1024))
     const progress = dialog.getByRole('progressbar', { name: '下载进度' })
     assert.equal(await progress.getAttribute('aria-valuenow'), '25')
@@ -555,15 +577,17 @@ for (const [platform, viewport] of [['android', { width: 320, height: 480 }], ['
     assert.equal(await progress.getAttribute('aria-valuenow'), '25')
     await page.evaluate(() => window.download.progress(4 * 1024 * 1024))
     await dialog.getByText('正在校验…').waitFor()
-    const install = button(page, platform === 'android' ? '安装更新' : '安装并重启')
+    const install = button(page, platform === 'android'
+      ? (beta ? '安装测试版' : '安装更新')
+      : (beta ? '安装测试版并重启' : '安装并重启'))
     assert.equal(await install.count(), 0)
     await page.evaluate(() => window.download.finish())
     await install.waitFor()
     assert.match(await dialog.innerText(), /安装包已校验/)
     assert.ok(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth && el.clientHeight <= innerHeight))
     assert.deepEqual(await calls(page), [
-      { command: 'check_update', id: 1 },
-      { command: 'download_update', version: '1.2.3', id: 2 },
+      { command: 'check_update', channel, id: 1 },
+      { command: 'download_update', channel, version: '1.2.3', id: 2 },
     ])
 
     if (platform === 'android') {
@@ -581,14 +605,37 @@ for (const [platform, viewport] of [['android', { width: 320, height: 480 }], ['
       await page.evaluate(() => window.update.finish('restarting'))
       await dialog.getByText('正在重启帧览').waitFor()
     }
-    assert.deepEqual((await calls(page)).at(-1), { command: 'install_update', version: '1.2.3' })
+    assert.deepEqual((await calls(page)).at(-1), { command: 'install_update', channel, version: '1.2.3' })
   })
 }
 
-test('取消更新后不接受迟到结果，校验失败不能安装', async (t) => {
+test('切换渠道时即使版本号相同也不能安装上一渠道已下载的包', async (t) => {
   const page = await openPage(t, phone, mockNative)
   await button(page, '设置').click()
+  await button(page, '检查测试版').click()
+  await page.evaluate((data) => window.update.finish(data), available)
+  await button(page, '下载测试版').click()
+  await page.evaluate(() => window.download.finish())
+  await button(page, '安装测试版').waitFor()
+
   await button(page, '检查更新').click()
+  assert.equal(await button(page, '安装测试版').count(), 0)
+  await page.evaluate((data) => window.update.finish(data), available)
+  await button(page, '下载更新').waitFor()
+  assert.equal(await button(page, '安装更新').count(), 0)
+  await button(page, '下载更新').click()
+  await page.evaluate(() => window.download.finish())
+  await button(page, '安装更新').click()
+  assert.deepEqual((await calls(page)).map(({ command, channel }) => [command, channel]), [
+    ['check_update', 'beta'], ['download_update', 'beta'],
+    ['check_update', 'stable'], ['download_update', 'stable'], ['install_update', 'stable'],
+  ])
+})
+
+test('跨渠道取消后不接受迟到结果，校验失败不能安装', async (t) => {
+  const page = await openPage(t, phone, mockNative)
+  await button(page, '设置').click()
+  await button(page, '检查测试版').click()
   await page.evaluate(() => { window.cancelled = window.update })
   await button(page, '取消检查').click()
   await button(page, '检查更新').click()
@@ -599,7 +646,9 @@ test('取消更新后不接受迟到结果，校验失败不能安装', async (t
   await button(page, '下载更新').click()
   await page.evaluate(() => { window.late = window.download })
   await button(page, '取消下载').click()
-  await button(page, '下载更新').click()
+  await button(page, '检查测试版').click()
+  await page.evaluate((data) => window.update.finish(data), available)
+  await button(page, '下载测试版').click()
   await page.evaluate(() => {
     window.late.progress(4 * 1024 * 1024)
     window.late.finish()
@@ -608,9 +657,12 @@ test('取消更新后不接受迟到结果，校验失败不能安装', async (t
   await page.evaluate(() => window.download.reject('安装包校验失败'))
   await page.getByRole('alert').waitFor()
   assert.equal(await button(page, '安装更新').count(), 0)
-  assert.equal(await button(page, '下载更新').count(), 1)
-  const [check, cancelCheck, , first, cancelFirst, retry] = await calls(page)
+  assert.equal(await button(page, '安装测试版').count(), 0)
+  assert.equal(await button(page, '下载测试版').count(), 1)
+  const [check, cancelCheck, , first, cancelFirst, , retry] = await calls(page)
   assert.deepEqual(cancelCheck, { command: 'cancel_update', id: check.id })
   assert.deepEqual(cancelFirst, { command: 'cancel_update', id: first.id })
   assert.notEqual(first.id, retry.id)
+  assert.equal(first.channel, 'stable')
+  assert.equal(retry.channel, 'beta')
 })
