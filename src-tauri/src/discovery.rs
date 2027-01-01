@@ -32,7 +32,7 @@ const MAX_QUERIES: usize = 72;
 const MAX_PEERS: usize = 128;
 const MAX_PACKET: usize = 2048;
 const RPC_TIMEOUT: Duration = Duration::from_millis(2300);
-const ROUND_TIMEOUT: Duration = Duration::from_secs(12);
+pub(crate) const ROUND_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Stats {
@@ -42,24 +42,27 @@ pub(crate) struct Stats {
     found: bool,
 }
 
-/// Keep stats outside the timed future so expiry never becomes a valid reply.
-pub(crate) async fn dht(hash: Id, peers: Sender<Addr>, report: impl Fn(Stats)) -> Stats {
+pub(crate) fn routers() -> &'static [&'static str] {
     if cfg!(any(test, feature = "local-fixtures")) {
-        return Stats::default();
+        &[]
+    } else {
+        &ROUTERS
     }
-    search(hash, &peers, &ROUTERS, ROUND_TIMEOUT, report).await
 }
 
-async fn search(
+// Return after the first round that supplied candidates. The resolver can
+// resume the remaining round after exhausting those candidates. Preserve
+// cumulative reply counts across both attempts, including partial rounds.
+pub(crate) async fn search(
+    mut stats: Stats,
     hash: Id,
     peers: &Sender<Addr>,
     seeds: &[&str],
     budget: Duration,
     report: impl Fn(Stats),
 ) -> Stats {
-    let mut stats = Stats::default();
-    for round in 1..=2 {
-        if peers.is_closed() || stats.found {
+    for round in stats.round + 1..=2 {
+        if peers.is_closed() || seeds.is_empty() {
             break;
         }
         stats.round = round;
@@ -70,6 +73,9 @@ async fn search(
             biased;
             _ = peers.closed() => break,
             _ = timeout(budget, lookup(hash, peers, seeds, &mut stats, &report)) => {}
+        }
+        if stats.found {
+            break;
         }
     }
     stats
@@ -274,10 +280,23 @@ fn decode(packet: &[u8], tx: Tx) -> Option<Reply> {
         }
     }
     if let Some(values) = body.get(b"values") {
-        for value in values.list()?.iter().take(MAX_PEERS) {
-            // Mixed IPv4/IPv6 lists are legal. Only emit compact IPv4 entries.
-            if let Some(addr) = compact(value.bytes()?) {
-                reply.peers.push(addr);
+        let values = values.list()?;
+        if let [value] = values {
+            // Some Mainline replies pack all endpoints into one list item.
+            // Never split a possible IPv6 sequence or a truncated address.
+            let bytes = value.bytes()?;
+            let (endpoints, rest) = bytes.as_chunks::<6>();
+            if rest.is_empty() && !bytes.len().is_multiple_of(18) {
+                for endpoint in endpoints.iter().take(MAX_PEERS) {
+                    reply.peers.push(compact(endpoint)?);
+                }
+            }
+        } else {
+            // BEP 5 / 32: one endpoint per item, possibly mixed IPv4/IPv6.
+            for value in values.iter().take(MAX_PEERS) {
+                if let Some(addr) = compact(value.bytes()?) {
+                    reply.peers.push(addr);
+                }
             }
         }
     }
@@ -285,7 +304,7 @@ fn decode(packet: &[u8], tx: Tx) -> Option<Reply> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn response(tx: Tx, payload: &[u8]) -> Vec<u8> {
@@ -338,6 +357,31 @@ mod tests {
     }
 
     #[test]
+    fn unpack_single_ipv4_values_item_without_guessing_ambiguous_lengths() {
+        let tx = *b"ab";
+        let peers = |bytes: &[u8]| {
+            let mut payload = format!("6:valuesl{}:", bytes.len()).into_bytes();
+            payload.extend_from_slice(bytes);
+            payload.push(b'e');
+            decode(&response(tx, &payload), tx).unwrap().peers
+        };
+        let pair = b"\x7f\0\0\x01\x1a\xe1\x7f\0\0\x02\x1a\xe2";
+        let first = Addr::new(Ipv4Addr::LOCALHOST, 6881);
+        let second = Addr::new(Ipv4Addr::new(127, 0, 0, 2), 6882);
+        assert_eq!(peers(&pair[..6]), [first]);
+        assert_eq!(peers(pair), [first, second]);
+        let packed = pair.repeat(MAX_PEERS / 2 + 1);
+        for len in [0, 5, 7, 13, 18, 36] {
+            assert!(peers(&packed[..len]).is_empty());
+        }
+        assert_eq!(peers(&packed).len(), MAX_PEERS);
+
+        // A packed string inside a multi-item list must not yield extra peers.
+        let mixed = b"6:valuesl12:abcdefghijkl6:\x7f\0\0\x01\x1a\xe1e";
+        assert_eq!(decode(&response(tx, mixed), tx).unwrap().peers, [first]);
+    }
+
+    #[test]
     fn nearest_first_with_one_probe_per_allowed_ip() {
         let mut queue = Frontier::default();
         let hash = [255; 20];
@@ -359,7 +403,14 @@ mod tests {
         let seed = router.local_addr().unwrap().to_string();
         let seeds = [seed.as_str()];
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        let mut lookup = Box::pin(search([0; 20], &tx, &seeds, ROUND_TIMEOUT, |_| {}));
+        let mut lookup = Box::pin(search(
+            Stats::default(),
+            [0; 20],
+            &tx,
+            &seeds,
+            ROUND_TIMEOUT,
+            |_| {},
+        ));
         let mut buf = [0; 128];
         let client = tokio::select! {
             addr = timeout(RPC_TIMEOUT, router.recv_from(&mut buf)) => addr.unwrap().unwrap().1,
@@ -374,25 +425,50 @@ mod tests {
         let router = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let seed = router.local_addr().unwrap().to_string();
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        let result = search([1; 20], &tx, &[&seed], Duration::from_millis(40), |_| {}).await;
+        let result = search(
+            Stats::default(),
+            [1; 20],
+            &tx,
+            &[&seed],
+            Duration::from_millis(40),
+            |_| {},
+        )
+        .await;
         assert_eq!((result.round, result.routers, result.replies), (2, 0, 0));
         assert!(!result.found);
+        // A local socket failure must not pass as two unanswered queries.
+        for _ in 0..2 {
+            timeout(RPC_TIMEOUT, request(&router, b"find_node"))
+                .await
+                .expect("missing loopback bootstrap query");
+        }
+    }
+
+    async fn request(socket: &UdpSocket, method: &[u8]) -> (SocketAddr, Tx) {
+        let mut buf = [0; 128];
+        let (n, client) = socket.recv_from(&mut buf).await.unwrap();
+        let msg = parse(&buf[..n]).unwrap();
+        assert_eq!(msg.get(b"q").unwrap().bytes().unwrap(), method);
+        (
+            client,
+            msg.get(b"t").unwrap().bytes().unwrap().try_into().unwrap(),
+        )
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+    pub(crate) async fn respond(router: &UdpSocket, node: &UdpSocket, payload: &[u8]) {
+        let (addr, tid) = request(router, b"find_node").await;
+        let mut nodes = b"5:nodes26:01234567890123456789\x7f\0\0\x02".to_vec();
+        nodes.extend_from_slice(&node.local_addr().unwrap().port().to_be_bytes());
+        router.send_to(&response(tid, &nodes), addr).await.unwrap();
+        let (addr, tid) = request(node, b"get_peers").await;
+        node.send_to(&response(tid, payload), addr).await.unwrap();
     }
 
     // These platforms route the entire loopback block without adding aliases.
     #[cfg(any(windows, target_os = "linux", target_os = "android"))]
     #[tokio::test]
     async fn loopback_bootstrap_and_get_peers() {
-        async fn request(socket: &UdpSocket, method: &[u8]) -> (SocketAddr, Tx) {
-            let mut buf = [0; 128];
-            let (n, client) = socket.recv_from(&mut buf).await.unwrap();
-            let msg = parse(&buf[..n]).unwrap();
-            assert_eq!(msg.get(b"q").unwrap().bytes().unwrap(), method);
-            (
-                client,
-                msg.get(b"t").unwrap().bytes().unwrap().try_into().unwrap(),
-            )
-        }
         let router = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let node = UdpSocket::bind("127.0.0.2:0").await.unwrap();
         let seed = router.local_addr().unwrap().to_string();
@@ -403,25 +479,29 @@ mod tests {
             let responder = async {
                 // A valid response with nodes but no peers must not suppress retry.
                 for round in 1..=rounds {
-                    let (addr, tid) = request(&router, b"find_node").await;
-                    let mut nodes = b"5:nodes26:01234567890123456789\x7f\0\0\x02".to_vec();
-                    nodes.extend_from_slice(&node.local_addr().unwrap().port().to_be_bytes());
-                    router.send_to(&response(tid, &nodes), addr).await.unwrap();
-                    let (addr, tid) = request(&node, b"get_peers").await;
                     if round < success_round {
-                        node.send_to(&response(tid, b"5:nodes0:"), addr)
-                            .await
-                            .unwrap();
-                        continue;
+                        respond(&router, &node, b"5:nodes0:").await;
+                    } else if round == 2 {
+                        // Packed endpoints pass through the same duplicate,
+                        // private-address and zero-port filters.
+                        let values = b"6:valuesl24:\x7f\0\0\x01\x1a\xe1\x7f\0\0\x01\x1a\xe1\x0a\0\0\x01\x1a\xe1\x7f\0\0\x01\0\0e";
+                        respond(&router, &node, values).await;
+                    } else {
+                        let values = b"6:valuesl6:\x7f\0\0\x01\x1a\xe16:\x7f\0\0\x01\x1a\xe16:\x0a\0\0\x01\x1a\xe1e";
+                        respond(&router, &node, values).await;
                     }
-                    let values =
-                    b"6:valuesl6:\x7f\0\0\x01\x1a\xe16:\x7f\0\0\x01\x1a\xe16:\x0a\0\0\x01\x1a\xe1e";
-                    node.send_to(&response(tid, values), addr).await.unwrap();
                 }
             };
             timeout(Duration::from_secs(5), async {
                 let (result, _) = tokio::join!(
-                    search([7; 20], &tx, &seeds, ROUND_TIMEOUT, |_| {}),
+                    search(
+                        Stats::default(),
+                        [7; 20],
+                        &tx,
+                        &seeds,
+                        ROUND_TIMEOUT,
+                        |_| {}
+                    ),
                     responder
                 );
                 let n = usize::from(rounds);

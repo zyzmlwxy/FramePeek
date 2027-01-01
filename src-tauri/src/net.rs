@@ -8,13 +8,12 @@ pub(crate) enum PeerRoute {
     System,
     #[cfg(windows)]
     Direct(crate::direct::Adapter),
+    #[cfg(target_os = "android")]
+    Direct(crate::android_direct::Adapter),
 }
 
 impl PeerRoute {
-    pub(crate) fn select(direct: bool) -> Result<Self, &'static str> {
-        if !direct {
-            return Ok(Self::System);
-        }
+    pub(crate) fn direct() -> Result<Self, &'static str> {
         if cfg!(any(test, feature = "local-fixtures")) {
             return Err("本地测试模式不支持直连");
         }
@@ -24,7 +23,11 @@ impl PeerRoute {
                 .map(Self::Direct)
                 .ok_or("找不到可直连的物理网卡，请检查 Wi-Fi 或有线网络后重试")
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "android")]
+        {
+            crate::android_direct::select().map(Self::Direct)
+        }
+        #[cfg(not(any(windows, target_os = "android")))]
         Err("当前平台不支持直连")
     }
 
@@ -32,7 +35,7 @@ impl PeerRoute {
         anyhow::ensure!(allowed(addr), "blocked destination");
         match self {
             Self::System => Ok(TcpStream::connect(addr).await?),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "android"))]
             Self::Direct(adapter) => adapter.connect(addr).await,
         }
     }
@@ -78,10 +81,8 @@ fn public(ip: std::net::Ipv4Addr) -> bool {
 mod tests {
     use super::*;
     #[test]
-    fn route_is_per_request_and_fails_closed_in_loopback_tests() {
-        assert!(matches!(PeerRoute::select(false), Ok(PeerRoute::System)));
-        assert!(PeerRoute::select(true).is_err());
-        assert!(matches!(PeerRoute::select(false), Ok(PeerRoute::System)));
+    fn no_physical_adapters_in_loopback_tests() {
+        assert!(PeerRoute::direct().is_err());
     }
 
     #[test]
