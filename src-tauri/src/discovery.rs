@@ -27,31 +27,52 @@ const ROUTERS: [&str; 4] = [
     "router.bittorrent.com:6881",
     "router.bt.ouinet.work:6881",
 ];
-const PARALLEL: usize = 6;
+const PARALLEL: usize = 8;
 const MAX_QUERIES: usize = 72;
 const MAX_PEERS: usize = 128;
 const MAX_PACKET: usize = 2048;
 const RPC_TIMEOUT: Duration = Duration::from_millis(2300);
-const LOOKUP_TIMEOUT: Duration = Duration::from_secs(18);
+const ROUND_TIMEOUT: Duration = Duration::from_secs(12);
 
-/// Dropping this future closes its only UDP socket. Neither DNS completion
-/// nor a late datagram can schedule more queries after cancellation.
-pub(crate) async fn dht(hash: Id, peers: Sender<Addr>) -> Result<()> {
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Stats {
+    pub round: u8,
+    pub routers: usize,
+    pub replies: usize,
+    found: bool,
+}
+
+/// Keep stats outside the timed future so expiry never becomes a valid reply.
+pub(crate) async fn dht(hash: Id, peers: Sender<Addr>, report: impl Fn(Stats)) -> Stats {
     if cfg!(any(test, feature = "local-fixtures")) {
-        return Ok(());
+        return Stats::default();
     }
-    tokio::select! {
-        biased;
-        _ = peers.closed() => Ok(()),
-        result = timeout(LOOKUP_TIMEOUT, async {
-            // A cold start may yield a stale or empty routing table. Retry
-            // bootstrap once only if no get_peers endpoint replied.
-            if lookup(hash, &peers, &ROUTERS).await.is_err() {
-                return lookup(hash, &peers, &ROUTERS).await;
-            }
-            Ok(())
-        }) => result.unwrap_or(Ok(())),
+    search(hash, &peers, &ROUTERS, ROUND_TIMEOUT, report).await
+}
+
+async fn search(
+    hash: Id,
+    peers: &Sender<Addr>,
+    seeds: &[&str],
+    budget: Duration,
+    report: impl Fn(Stats),
+) -> Stats {
+    let mut stats = Stats::default();
+    for round in 1..=2 {
+        if peers.is_closed() || stats.found {
+            break;
+        }
+        stats.round = round;
+        report(stats);
+        // Seed replies can be stale or empty. A new socket, node ID and
+        // random find_node targets give a second independent starting point.
+        tokio::select! {
+            biased;
+            _ = peers.closed() => break,
+            _ = timeout(budget, lookup(hash, peers, seeds, &mut stats, &report)) => {}
+        }
     }
+    stats
 }
 
 #[derive(Default)]
@@ -88,7 +109,13 @@ struct Request {
     bootstrap: bool,
 }
 
-async fn lookup(hash: Id, peers: &Sender<Addr>, seeds: &[&str]) -> Result<()> {
+async fn lookup(
+    hash: Id,
+    peers: &Sender<Addr>,
+    seeds: &[&str],
+    stats: &mut Stats,
+    report: &impl Fn(Stats),
+) -> Result<()> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
     let mut routers = seeds
         .iter()
@@ -100,7 +127,6 @@ async fn lookup(hash: Id, peers: &Sender<Addr>, seeds: &[&str]) -> Result<()> {
     let mut found = HashSet::new();
     let mut sent = 0;
     let mut received = 0;
-    let mut answered = false;
     // One extra byte distinguishes a truncated datagram from an exact fit.
     let mut buffer = [0u8; MAX_PACKET + 1];
     loop {
@@ -125,7 +151,6 @@ async fn lookup(hash: Id, peers: &Sender<Addr>, seeds: &[&str]) -> Result<()> {
             }
         }
         if pending.is_empty() && (routers.is_empty() || sent == MAX_QUERIES) {
-            anyhow::ensure!(answered, "DHT lookup received no valid get_peers replies");
             return Ok(());
         }
         let wake = pending.values().map(|req| req.expires).min();
@@ -156,13 +181,16 @@ async fn lookup(hash: Id, peers: &Sender<Addr>, seeds: &[&str]) -> Result<()> {
                     queue.add(addr, Some(distance(id, hash)));
                 }
                 if bootstrap {
+                    stats.routers += 1;
                     continue;
                 }
-                answered = true;
+                stats.replies += 1;
+                report(*stats);
                 for addr in reply.peers {
                     if !allowed(addr) || !found.insert(addr) {
                         continue;
                     }
+                    stats.found = true;
                     if peers.send(addr).await.is_err() || found.len() >= MAX_PEERS {
                         return Ok(());
                     }
@@ -221,13 +249,25 @@ fn decode(packet: &[u8], tx: Tx) -> Option<Reply> {
     if body.get(b"id")?.bytes()?.len() != 20 {
         return None;
     }
-    let mut reply = Reply::default();
-    if let Some(nodes) = body.get(b"nodes") {
-        let bytes = nodes.bytes()?;
-        if bytes.len() % 26 != 0 {
+    // An ID by itself is a ping reply, not a lookup result.
+    if body.get(b"nodes").is_none()
+        && body.get(b"values").is_none()
+        && body.get(b"nodes6").is_none()
+    {
+        return None;
+    }
+    if let Some(nodes) = body.get(b"nodes6") {
+        if !nodes.bytes()?.as_chunks::<38>().1.is_empty() {
             return None;
         }
-        for node in bytes.chunks_exact(26).take(16) {
+    }
+    let mut reply = Reply::default();
+    if let Some(nodes) = body.get(b"nodes") {
+        let (nodes, remainder) = nodes.bytes()?.as_chunks::<26>();
+        if !remainder.is_empty() {
+            return None;
+        }
+        for node in nodes.iter().take(16) {
             reply
                 .nodes
                 .push((node[..20].try_into().ok()?, compact(&node[20..])?));
@@ -290,6 +330,8 @@ mod tests {
         for cut in 0..packet.len() {
             assert!(decode(&packet[..cut], tx).is_none());
         }
+        assert!(decode(&response(tx, b""), tx).is_none());
+        assert!(decode(&response(tx, b"6:nodes6i1e"), tx).is_none());
         assert!(decode(&response(tx, b"5:nodes3:bad"), tx).is_none());
         assert!(decode(&[b'l'; MAX_PACKET + 1], tx).is_none());
         assert!(decode(&query([0; 20], None, tx), tx).is_none());
@@ -317,7 +359,7 @@ mod tests {
         let seed = router.local_addr().unwrap().to_string();
         let seeds = [seed.as_str()];
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        let mut lookup = Box::pin(lookup([0; 20], &tx, &seeds));
+        let mut lookup = Box::pin(search([0; 20], &tx, &seeds, ROUND_TIMEOUT, |_| {}));
         let mut buf = [0; 128];
         let client = tokio::select! {
             addr = timeout(RPC_TIMEOUT, router.recv_from(&mut buf)) => addr.unwrap().unwrap().1,
@@ -325,6 +367,16 @@ mod tests {
         };
         drop(lookup);
         UdpSocket::bind(client).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn silent_routers_do_not_count_as_empty_replies() {
+        let router = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let seed = router.local_addr().unwrap().to_string();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let result = search([1; 20], &tx, &[&seed], Duration::from_millis(40), |_| {}).await;
+        assert_eq!((result.round, result.routers, result.replies), (2, 0, 0));
+        assert!(!result.found);
     }
 
     // These platforms route the entire loopback block without adding aliases.
@@ -345,24 +397,46 @@ mod tests {
         let node = UdpSocket::bind("127.0.0.2:0").await.unwrap();
         let seed = router.local_addr().unwrap().to_string();
         let seeds = [seed.as_str()];
-        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
-        let responder = async {
-            let (addr, tid) = request(&router, b"find_node").await;
-            let mut nodes = b"5:nodes26:01234567890123456789\x7f\0\0\x02".to_vec();
-            nodes.extend_from_slice(&node.local_addr().unwrap().port().to_be_bytes());
-            router.send_to(&response(tid, &nodes), addr).await.unwrap();
-            let (addr, tid) = request(&node, b"get_peers").await;
-            let values =
-                b"6:valuesl6:\x7f\0\0\x01\x1a\xe16:\x7f\0\0\x01\x1a\xe16:\x0a\0\0\x01\x1a\xe1e";
-            node.send_to(&response(tid, values), addr).await.unwrap();
-        };
-        timeout(Duration::from_secs(5), async {
-            let (result, _) = tokio::join!(lookup([7; 20], &tx, &seeds), responder);
-            result.unwrap();
-        })
-        .await
-        .unwrap();
-        assert_eq!(rx.try_recv().unwrap(), Addr::new(Ipv4Addr::LOCALHOST, 6881));
-        assert!(rx.try_recv().is_err());
+        for success_round in [1u8, 2, 3] {
+            let rounds = success_round.min(2);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+            let responder = async {
+                // A valid response with nodes but no peers must not suppress retry.
+                for round in 1..=rounds {
+                    let (addr, tid) = request(&router, b"find_node").await;
+                    let mut nodes = b"5:nodes26:01234567890123456789\x7f\0\0\x02".to_vec();
+                    nodes.extend_from_slice(&node.local_addr().unwrap().port().to_be_bytes());
+                    router.send_to(&response(tid, &nodes), addr).await.unwrap();
+                    let (addr, tid) = request(&node, b"get_peers").await;
+                    if round < success_round {
+                        node.send_to(&response(tid, b"5:nodes0:"), addr)
+                            .await
+                            .unwrap();
+                        continue;
+                    }
+                    let values =
+                    b"6:valuesl6:\x7f\0\0\x01\x1a\xe16:\x7f\0\0\x01\x1a\xe16:\x0a\0\0\x01\x1a\xe1e";
+                    node.send_to(&response(tid, values), addr).await.unwrap();
+                }
+            };
+            timeout(Duration::from_secs(5), async {
+                let (result, _) = tokio::join!(
+                    search([7; 20], &tx, &seeds, ROUND_TIMEOUT, |_| {}),
+                    responder
+                );
+                let n = usize::from(rounds);
+                assert_eq!(
+                    (result.round, result.routers, result.replies),
+                    (rounds, n, n)
+                );
+                assert_eq!(result.found, success_round <= 2);
+            })
+            .await
+            .unwrap();
+            if success_round <= 2 {
+                assert_eq!(rx.try_recv().unwrap(), Addr::new(Ipv4Addr::LOCALHOST, 6881));
+            }
+            assert!(rx.try_recv().is_err());
+        }
     }
 }

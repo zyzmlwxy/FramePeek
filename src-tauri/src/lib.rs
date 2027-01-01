@@ -44,11 +44,11 @@ async fn resolve_magnet(
     direct_peers: Option<bool>,
     progress: Channel<magnet::Progress>,
     active: tauri::State<'_, Active>,
-) -> Result<Response, &'static str> {
+) -> Result<Response, String> {
     let cancelled = active.start(id);
     let result = tokio::select! {
         biased;
-        _ = cancelled => Err("已取消解析"),
+        _ = cancelled => Err("已取消解析".into()),
         result = magnet::resolve(&link, direct_peers.unwrap_or(false), |p| { let _ = progress.send(p); }) => result,
     };
     active.clear(id);

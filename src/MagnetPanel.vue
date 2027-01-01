@@ -33,6 +33,20 @@ const heading = computed(() => {
   return props.state.status === 'failed' ? '未能获取文件目录' : '已取消解析'
 })
 const peers = computed(() => (props.state.status === 'resolving' ? props.state.peers : 0))
+const round = computed(() => resolving.value?.dhtRound ?? 0)
+const searching = computed(() => resolving.value?.phase === 'discovering' && round.value > 0)
+const replies = computed(() => resolving.value?.dhtReplies ?? 0)
+const readingHint = computed(() => {
+  if (!searching.value) return step.value.hint
+  return round.value === 2
+    ? '第 2 轮 · 重新查找分享者'
+    : '第 1 轮 · 正在查找分享者'
+})
+const note = computed(() =>
+  searching.value
+    ? 'DHT 节点会帮助查找资源。找到分享者后，才能向对方请求目录。'
+    : '进度按单个节点提供的元数据计算，不含查找节点和重试所用流量。',
+)
 const message = computed(() =>
   props.state.status === 'failed' ? props.state.message : '解析已取消，未获取文件目录。',
 )
@@ -71,7 +85,7 @@ const symbol = computed(() =>
         </li>
       </ol>
       <div class="reading">
-        <span>{{ step.hint }}</span>
+        <span>{{ readingHint }}</span>
         <strong v-if="percent !== null" class="reading-percent">{{ percent }}%</strong>
       </div>
       <div
@@ -90,18 +104,30 @@ const symbol = computed(() =>
         ></div>
       </div>
       <dl class="reading-stats">
-        <div>
-          <dt>已发现节点</dt>
-          <dd>{{ peers }} 个</dd>
-        </div>
-        <div>
-          <dt>元数据</dt>
-          <dd>{{ amount }}</dd>
-        </div>
+        <template v-if="searching">
+          <div>
+            <dt>DHT 回复</dt>
+            <dd>{{ replies }} 次</dd>
+          </div>
+          <div>
+            <dt>已发现分享者</dt>
+            <dd>{{ peers }} 个</dd>
+          </div>
+        </template>
+        <template v-else>
+          <div>
+            <dt>候选分享者</dt>
+            <dd>{{ peers }} 个</dd>
+          </div>
+          <div>
+            <dt>元数据</dt>
+            <dd>{{ amount }}</dd>
+          </div>
+        </template>
       </dl>
       <p class="metric-note">
         <Info :size="14" />
-        <span>进度按单个节点提供的元数据计算，不含查找节点和重试所用流量。</span>
+        <span>{{ note }}</span>
       </p>
       <div class="magnet-actions">
         <button type="button" class="magnet-button" @click="emit('cancel')">

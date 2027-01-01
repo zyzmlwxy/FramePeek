@@ -88,21 +88,29 @@ fn parse(input: &str) -> Result<Magnet, &'static str> {
 }
 
 #[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Progress {
     phase: &'static str,
     peers: usize,
+    dht_round: u8,
+    dht_replies: usize,
     received: usize,
     total: usize,
 }
 
-async fn discover(input: Magnet, peer_id: [u8; 20], tx: mpsc::Sender<SocketAddrV4>) -> bool {
+async fn discover(
+    input: Magnet,
+    peer_id: [u8; 20],
+    tx: mpsc::Sender<SocketAddrV4>,
+    report: impl Fn(discovery::Stats),
+) -> discovery::Stats {
     let hash = input.hash;
     for addr in input.direct {
         if tx.send(addr).await.is_err() {
-            return false;
+            return discovery::Stats::default();
         }
     }
-    let dht = discovery::dht(hash, tx.clone());
+    let dht = discovery::dht(hash, tx.clone(), report);
     let trackers = stream::iter(input.trackers).for_each_concurrent(4, |url| {
         let sender = tx.clone();
         async move {
@@ -114,7 +122,28 @@ async fn discover(input: Magnet, peer_id: [u8; 20], tx: mpsc::Sender<SocketAddrV
         }
     });
     let (dht_result, _) = tokio::join!(dht, trackers);
-    dht_result.is_ok()
+    dht_result
+}
+
+fn no_peers(stats: discovery::Stats, trackers: bool) -> String {
+    if stats.round == 0 {
+        return "未发现可用节点。请稍后重试或改用 .torrent 文件。".into();
+    }
+    let reason = if stats.routers == 0 {
+        "DHT 引导节点未响应，请检查网络是否允许 UDP。".to_owned()
+    } else if stats.replies == 0 {
+        "已联系到 DHT 引导节点，但后续查询没有收到有效回复。".to_owned()
+    } else {
+        format!(
+            "已查找 {} 轮，收到 {} 次 DHT 回复，未找到可用的分享者地址。",
+            stats.round, stats.replies
+        )
+    };
+    if trackers {
+        format!("{reason}链接中的 Tracker 也未提供可用地址。请稍后重试或打开 .torrent 文件。")
+    } else {
+        format!("{reason}链接未附可用的 Tracker。可稍后重试，或向发布者索取带 Tracker 的链接或 .torrent 文件。")
+    }
 }
 
 // All socket futures are owned by this call. Dropping it on completion,
@@ -123,27 +152,37 @@ pub(crate) async fn resolve(
     input: &str,
     direct_peers: bool,
     notify: impl Fn(Progress) + Sync,
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<Vec<u8>, String> {
     let input = parse(input)?;
     let route = PeerRoute::select(direct_peers)?;
     let hash = input.hash;
     let mut peer_id: [u8; 20] = rand::random();
     peer_id[..8].copy_from_slice(b"-FP0200-");
     let (tx, mut rx) = mpsc::channel(128);
-    let discovery = discover(input, peer_id, tx);
-    tokio::pin!(discovery);
+    let has_trackers = !input.trackers.is_empty();
     let mut discovering = true;
-    let mut dht_responded = true;
+    let mut stats = discovery::Stats::default();
     let mut more_peers = true;
     let mut seen = HashSet::new();
     let slots = Semaphore::new(2);
     let status = Mutex::new(Progress {
         phase: "discovering",
         peers: 0,
+        dht_round: 0,
+        dht_replies: 0,
         received: 0,
         total: 0,
     });
     notify(*status.lock().unwrap());
+    let discovery = discover(input, peer_id, tx, |stats| {
+        let mut p = status.lock().unwrap();
+        if p.phase == "discovering" {
+            p.dht_round = stats.round;
+            p.dht_replies = stats.replies;
+            notify(*p);
+        }
+    });
+    tokio::pin!(discovery);
     let report = |n: usize, total: usize| {
         let mut p = status.lock().unwrap();
         // Avoid dozens of IPC calls per second on a large torrent.
@@ -164,11 +203,11 @@ pub(crate) async fn resolve(
                     "查找节点超时，请检查网络或改用 .torrent 文件"
                 } else {
                     "已找到节点，但 60 秒内未取得校验通过的目录。请重试或改用 .torrent 文件"
-                });
+                }.to_owned());
             }
             responded = &mut discovery, if discovering => {
                 discovering = false;
-                dht_responded = responded;
+                stats = responded;
             },
             candidate = rx.recv(), if more_peers && pending.len() < 8 => {
                 if let Some(addr) = candidate {
@@ -198,6 +237,7 @@ pub(crate) async fn resolve(
                         peers: seen.len(),
                         received: bytes.len(),
                         total: bytes.len(),
+                        ..*status.lock().unwrap()
                     });
                     return Ok(bytes);
                 }
@@ -207,20 +247,40 @@ pub(crate) async fn resolve(
             break;
         }
     }
-    Err(if seen.is_empty() && !dht_responded {
-        "未收到 DHT 节点的有效响应。请检查网络是否支持 UDP，或改用 .torrent 文件"
-    } else if seen.is_empty() {
-        "未发现可用节点。请检查网络、稍后重试，或改用 .torrent 文件"
+    Err(if seen.is_empty() {
+        no_peers(stats, has_trackers)
     } else if status.lock().unwrap().total == 0 {
-        "已发现节点，但未能建立元数据连接。请稍后重试"
+        format!(
+            "尝试连接了 {} 个候选分享者，但没有建立元数据连接。请稍后重试或改用 .torrent 文件。",
+            seen.len()
+        )
     } else {
-        "未能获取完整且校验通过的元数据。请重试或改用 .torrent 文件"
+        "未能获取完整且校验通过的元数据。请重试或改用 .torrent 文件".into()
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hash_only_link_and_dht_failures() {
+        let link = format!("magnet:?xt=urn:btih:{}", "ab".repeat(20));
+        let input = parse(&link).unwrap();
+        assert_eq!(input.hash, [0xab; 20]);
+        assert!(input.trackers.is_empty() && input.direct.is_empty());
+
+        let mut stats = discovery::Stats::default();
+        stats.round = 2;
+        assert!(no_peers(stats, false).contains("引导节点未响应"));
+        stats.routers = 1;
+        assert!(no_peers(stats, false).contains("后续查询"));
+        stats.replies = 12;
+        let message = no_peers(stats, false);
+        assert!(message.contains("12 次 DHT 回复"));
+        assert!(message.contains("未附可用的 Tracker"));
+        assert!(!no_peers(stats, true).contains("未附可用的 Tracker"));
+    }
+
     #[test]
     fn hex_base32_hybrid_and_unsupported() {
         let hash = [0xab; 20];

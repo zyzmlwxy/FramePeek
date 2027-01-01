@@ -202,12 +202,9 @@ fn parse_http(body: &[u8]) -> Result<Vec<SocketAddrV4>> {
 }
 
 fn compact(bytes: &[u8]) -> Result<Vec<SocketAddrV4>> {
-    let chunks = bytes.chunks_exact(6);
-    ensure!(
-        chunks.remainder().is_empty(),
-        "Truncated compact tracker peers"
-    );
-    Ok(filter_peers(chunks.map(|p| {
+    let (chunks, remainder) = bytes.as_chunks::<6>();
+    ensure!(remainder.is_empty(), "Truncated compact tracker peers");
+    Ok(filter_peers(chunks.iter().map(|p| {
         SocketAddrV4::new(
             Ipv4Addr::new(p[0], p[1], p[2], p[3]),
             u16::from_be_bytes([p[4], p[5]]),

@@ -14,6 +14,8 @@ export type Progress = {
   peers: number
   received: number
   total: number
+  dhtRound?: number
+  dhtReplies?: number
 }
 
 export type Lookup = { name: string; hash: string } & (
