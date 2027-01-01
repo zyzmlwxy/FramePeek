@@ -61,7 +61,9 @@ for (const mobile of [false, true]) {
     await page.getByLabel('磁力链接').fill(magnet)
     await page.getByRole('button', { name: /^解析/ }).click()
     await page.getByText('网页版不连接 BT 网络').waitFor()
+    await page.getByRole('button', { name: '设置', exact: true }).click()
     assert.equal(await page.getByRole('checkbox').count(), 0)
+    await page.getByRole('button', { name: '完成' }).click()
     await page.locator('input[type=file]').setInputFiles({
       name: 'local.torrent',
       mimeType: 'application/x-bittorrent',
@@ -76,44 +78,93 @@ for (const mobile of [false, true]) {
   })
 }
 
-test('模拟 Windows IPC：仅本次直连在提交后复位，取消后重试使用系统路由', async (t) => {
-  const page = await openPage(t, undefined, (metadata) => {
-    window.isTauri = true
-    window.calls = []
-    let cancel
-    window.__TAURI_INTERNALS__ = {
-      transformCallback: () => 1,
-      async invoke(command, args) {
-        if (command === 'supports_peer_direct') return true
-        const { id, link, directPeers, progress } = args
-        if (command === 'cancel_magnet') {
-          window.calls.push({ command, id })
-          return cancel('已取消解析')
+function mockNative(metadata) {
+  window.isTauri = true
+  window.calls = []
+  window.__TAURI_INTERNALS__ = {
+    transformCallback: () => 1,
+    async invoke(command, args) {
+      if (command === 'supports_peer_fallback') return true
+      const { progress, ...request } = args
+      window.calls.push({ command, ...request })
+      if (command === 'cancel_magnet') return window.lookup.cancel('已取消解析')
+      if (command !== 'resolve_magnet') throw new Error(command)
+      return new Promise((resolve, reject) => {
+        window.lookup = {
+          cancel: reject,
+          finish: () => resolve(new TextEncoder().encode(metadata).buffer),
+          report: (direct) => progress.onmessage({
+            phase: 'metadata', peers: 1, received: 1, total: 2, direct,
+          }),
         }
-        if (command !== 'resolve_magnet') throw new Error(command)
-        window.calls.push({ command, id, link, directPeers })
-        if (window.calls.length > 1) return new TextEncoder().encode(metadata).buffer
-        progress.onmessage({ phase: 'metadata', peers: 1, received: 1, total: 2 })
-        return new Promise((_, reject) => { cancel = reject })
-      },
-    }
+      })
+    },
+  }
+}
+
+for (const mobile of [false, true]) {
+  test(`模拟 ${mobile ? 'Android' : 'Windows'} IPC，失败后直连设置跨重启保存，只影响后续请求`, async (t) => {
+    const viewport = mobile ? { width: 360, height: 800 } : { width: 1230, height: 830 }
+    const page = await openPage(t, viewport, mockNative)
+    const settings = page.getByRole('button', { name: '设置', exact: true })
+    const fallback = page.getByRole('checkbox', { name: '失败后尝试直连' })
+    const done = page.getByRole('button', { name: '完成' })
+    const submit = page.getByRole('button', { name: /^解析/ })
+    const cancel = page.getByRole('button', { name: '取消解析' })
+    const retry = page.getByRole('button', { name: '重试' })
+    const input = page.getByLabel('磁力链接', { exact: true })
+
+    assert.equal(await page.getByRole('checkbox').count(), 0)
+    await settings.click()
+    assert.equal(await fallback.isChecked(), false)
+    const dialog = page.getByRole('dialog')
+    assert.match(await dialog.innerText(), /真实出口 IP.*移动流量/)
+    assert.ok(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth))
+    await done.click()
+    await input.fill(magnet)
+    await submit.click()
+    assert.equal(await page.evaluate(() => window.calls[0].fallbackPeers), false)
+    await cancel.click()
+
+    // Reload without pressing Done to verify that changes persist immediately.
+    await settings.click()
+    await fallback.check()
+    await page.reload()
+    await settings.click()
+    assert.equal(await fallback.isChecked(), true)
+    await done.click()
+    await input.fill(magnet)
+    await submit.click()
+    await page.evaluate(() => window.lookup.report(false))
+    await page.getByRole('heading', { name: /系统路由获取目录/ }).waitFor()
+    await cancel.click()
+    await retry.click()
+
+    // Turning it off changes the next retry, not a lookup already in progress.
+    await settings.click()
+    await fallback.uncheck()
+    await done.click()
+    await page.evaluate(() => window.lookup.report(true))
+    await page.getByRole('heading', { name: /正在直连 BT 节点/ }).waitFor()
+    assert.equal(await page.getByRole('progressbar').getAttribute('aria-valuenow'), '50')
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    await cancel.click()
+    await retry.click()
+    await page.evaluate(() => window.lookup.finish())
+    await page.getByRole('button', { name: /one\.mp4/ }).waitFor()
+
+    const calls = await page.evaluate(() => window.calls)
+    const [first, , second, , third] = calls
+    assert.equal(new Set([first.id, second.id, third.id]).size, 3)
+    assert.deepEqual(calls, [
+      { command: 'resolve_magnet', id: first.id, link: magnet, fallbackPeers: true },
+      { command: 'cancel_magnet', id: first.id },
+      { command: 'resolve_magnet', id: second.id, link: magnet, fallbackPeers: true },
+      { command: 'cancel_magnet', id: second.id },
+      { command: 'resolve_magnet', id: third.id, link: magnet, fallbackPeers: false },
+    ])
+    await page.reload()
+    await settings.click()
+    assert.equal(await fallback.isChecked(), false)
   })
-  const choice = page.getByRole('checkbox')
-  assert.equal(await choice.isChecked(), false)
-  await page.getByLabel('磁力链接').fill(magnet)
-  await choice.check()
-  await page.getByRole('button', { name: /^解析/ }).click()
-  assert.equal(await choice.isChecked(), false)
-  assert.equal(await page.getByRole('progressbar').getAttribute('aria-valuenow'), '50')
-  await page.getByRole('button', { name: '取消解析' }).click()
-  await page.getByRole('button', { name: '重试' }).click()
-  await page.getByRole('button', { name: /one\.mp4/ }).waitFor()
-  const calls = await page.evaluate(() => window.calls)
-  const [first, , retry] = calls
-  assert.notEqual(first.id, retry.id)
-  assert.deepEqual(calls, [
-    { command: 'resolve_magnet', id: first.id, link: magnet, directPeers: true },
-    { command: 'cancel_magnet', id: first.id },
-    { command: 'resolve_magnet', id: retry.id, link: magnet, directPeers: false },
-  ])
-})
+}

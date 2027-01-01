@@ -12,13 +12,21 @@ use serde::Serialize;
 use std::{collections::HashSet, net::SocketAddrV4, sync::Mutex, time::Duration};
 use tokio::{
     sync::{mpsc, Semaphore},
-    time::timeout,
+    time::{sleep_until, timeout, timeout_at, Instant},
 };
 use url::Url;
 
 const INVALID: &str = "未找到有效的 BT 资源标识，请检查磁力链接";
 const V2: &str = "暂不支持纯 BT v2 磁力链接，请改用 .torrent 文件或含 btih 的链接";
 const MAX_PEERS: usize = 128;
+const LOOKUP_LIMIT: Duration = Duration::from_secs(60);
+const FALLBACK_LIMIT: Duration = Duration::from_secs(15);
+
+fn new_peer_id() -> [u8; 20] {
+    let mut id: [u8; 20] = rand::random();
+    id[..8].copy_from_slice(b"-FP0201-");
+    id
+}
 
 struct Magnet {
     hash: [u8; 20],
@@ -91,6 +99,7 @@ fn parse(input: &str) -> Result<Magnet, &'static str> {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Progress {
     phase: &'static str,
+    pub(crate) direct: bool,
     peers: usize,
     dht_round: u8,
     dht_replies: usize,
@@ -150,23 +159,34 @@ fn no_peers(stats: discovery::Stats, trackers: bool) -> String {
 // cancellation or timeout also tears down competing searches and connections.
 pub(crate) async fn resolve(
     input: &str,
-    direct_peers: bool,
+    fallback: bool,
     notify: impl Fn(Progress) + Sync,
 ) -> Result<Vec<u8>, String> {
+    resolve_with(input, fallback, notify, PeerRoute::direct).await
+}
+
+// A selector allows loopback tests to exercise both phases without ever
+// enumerating adapters or permitting non-loopback traffic.
+pub(crate) async fn resolve_with(
+    input: &str,
+    fallback: bool,
+    notify: impl Fn(Progress) + Sync,
+    select_direct: impl FnOnce() -> Result<PeerRoute, &'static str>,
+) -> Result<Vec<u8>, String> {
     let input = parse(input)?;
-    let route = PeerRoute::select(direct_peers)?;
     let hash = input.hash;
-    let mut peer_id: [u8; 20] = rand::random();
-    peer_id[..8].copy_from_slice(b"-FP0200-");
+    let peer_id = new_peer_id();
     let (tx, mut rx) = mpsc::channel(128);
     let has_trackers = !input.trackers.is_empty();
     let mut discovering = true;
     let mut stats = discovery::Stats::default();
     let mut more_peers = true;
     let mut seen = HashSet::new();
+    let mut candidates = Vec::new();
     let slots = Semaphore::new(2);
     let status = Mutex::new(Progress {
         phase: "discovering",
+        direct: false,
         peers: 0,
         dht_round: 0,
         dht_replies: 0,
@@ -193,11 +213,27 @@ pub(crate) async fn resolve(
             notify(*p);
         }
     };
+    let complete = |bytes: Vec<u8>| {
+        // Only show 100% after verifying the info hash.
+        notify(Progress {
+            phase: "metadata",
+            received: bytes.len(),
+            total: bytes.len(),
+            ..*status.lock().unwrap()
+        });
+        Ok(bytes)
+    };
     let mut pending = FuturesUnordered::new();
-    let deadline = tokio::time::sleep(Duration::from_secs(60));
-    tokio::pin!(deadline);
+    let end = Instant::now() + LOOKUP_LIMIT;
+    let deadline = sleep_until(end);
+    let reserve = sleep_until(end - FALLBACK_LIMIT);
+    tokio::pin!(deadline, reserve);
     loop {
         tokio::select! {
+            // Reserve a bounded second phase only if no metadata transfer
+            // has started. Don't interrupt a slow but working connection.
+            _ = &mut reserve, if !candidates.is_empty()
+                && status.lock().unwrap().total == 0 => break,
             _ = &mut deadline => {
                 return Err(if seen.is_empty() {
                     "查找节点超时，请检查网络或改用 .torrent 文件"
@@ -214,6 +250,9 @@ pub(crate) async fn resolve(
                     if !allowed(addr) || !seen.insert(addr) {
                         continue;
                     }
+                    if fallback {
+                        candidates.push(addr);
+                    }
                     if seen.len() == MAX_PEERS {
                         more_peers = false;
                         rx.close();
@@ -224,22 +263,14 @@ pub(crate) async fn resolve(
                         p.phase = "connecting";
                         notify(*p);
                     }
-                    pending.push(peer::fetch(route, addr, hash, peer_id, &slots, report));
+                    pending.push(peer::fetch(PeerRoute::System, addr, hash, peer_id, &slots, report));
                 } else {
                     more_peers = false;
                 }
             }
             Some(result) = pending.next(), if !pending.is_empty() => {
                 if let Ok(bytes) = result {
-                    // Only show 100% after verifying the info hash.
-                    notify(Progress {
-                        phase: "metadata",
-                        peers: seen.len(),
-                        received: bytes.len(),
-                        total: bytes.len(),
-                        ..*status.lock().unwrap()
-                    });
-                    return Ok(bytes);
+                    return complete(bytes);
                 }
             }
         }
@@ -247,9 +278,51 @@ pub(crate) async fn resolve(
             break;
         }
     }
-    Err(if seen.is_empty() {
-        no_peers(stats, has_trackers)
-    } else if status.lock().unwrap().total == 0 {
+    if seen.is_empty() {
+        return Err(no_peers(stats, has_trackers));
+    }
+    if !candidates.is_empty() {
+        // Drop competing system sockets before switching. Never run DHT or
+        // trackers again, and give a pending cancellation priority.
+        drop(pending);
+        drop(rx);
+        tokio::task::yield_now().await;
+        let route = select_direct().map_err(|reason| {
+            format!(
+                "系统路由未能从 {} 个候选分享者获取目录。{reason}。",
+                candidates.len()
+            )
+        })?;
+        let peer_id = new_peer_id();
+        {
+            let mut p = status.lock().unwrap();
+            p.direct = true;
+            p.phase = "connecting";
+            p.received = 0;
+            p.total = 0;
+            notify(*p);
+        }
+        let retries = stream::iter(candidates)
+            .map(|addr| peer::fetch(route, addr, hash, peer_id, &slots, report))
+            .buffer_unordered(8);
+        let retry = async {
+            tokio::pin!(retries);
+            while let Some(result) = retries.next().await {
+                if let Ok(bytes) = result {
+                    return Some(bytes);
+                }
+            }
+            None
+        };
+        if let Ok(Some(bytes)) = timeout_at(end.min(Instant::now() + FALLBACK_LIMIT), retry).await {
+            return complete(bytes);
+        }
+        return Err(format!(
+            "发现 {} 个候选分享者，系统路由和直连均未取得校验通过的目录。请稍后重试或改用 .torrent 文件。",
+            seen.len()
+        ));
+    }
+    Err(if status.lock().unwrap().total == 0 {
         format!(
             "尝试连接了 {} 个候选分享者，但没有建立元数据连接。请稍后重试或改用 .torrent 文件。",
             seen.len()

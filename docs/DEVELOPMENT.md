@@ -50,6 +50,7 @@ find src-tauri/gen/android/app/build/outputs/apk -name '*-debug.apk' -type f
 - [Android 脚本](../scripts/setup-android.sh) 复用 `ANDROID_HOME`，默认为 `$HOME/Android/Sdk`。缺少命令行工具时下载并校验 Google 官方 Linux 包。首次运行按提示阅读并接受 SDK 许可，CI 自动处理所需组件的许可。
 - Tauri 2.13.1 的库和应用模板分别使用 API 36 和 37。安装 Platform 36、37.0，Build Tools 36.0.0、37.0.0，platform-tools、NDK r29（29.0.14206865）和 Rust 目标 `aarch64-linux-android`。环境脚本设置 `NDK_HOME`。
 - 首次检出或重新生成工程时运行 `android init`，平时可直接构建。对上面找到的 APK 执行 `bash scripts/verify-apk.sh 文件路径.apk`。不提交 `src-tauri/gen/`、Gradle 缓存、密钥或本机配置。调试签名随 Runner 变化。
+- `src-tauri/build.rs` 在构建时为生成的 Android 清单添加 `android.permission.ACCESS_NETWORK_STATE` 普通权限，供直连重试时读取网络状态。无需手改生成工程，APK 校验脚本会检查最终声明。
 - 在 Windows 上交叉构建 Android 时，如 NDK 链接报 `cannot find version script` 并出现乱码，改用纯英文的仓库和编译缓存路径，或为该 PowerShell 会话指定英文路径的 `CARGO_TARGET_DIR`。
 
 ## 自动化交付

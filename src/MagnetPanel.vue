@@ -29,7 +29,10 @@ const amount = computed(() => {
     : `${bytes(state.received)} / 大小未知`
 })
 const heading = computed(() => {
-  if (props.state.status === 'resolving') return '正在获取文件目录'
+  if (props.state.status === 'resolving') {
+    if (props.state.direct) return '系统路由未取得目录，正在直连 BT 节点'
+    return props.state.fallback ? '正在通过系统路由获取目录' : '正在获取文件目录'
+  }
   return props.state.status === 'failed' ? '未能获取文件目录' : '已取消解析'
 })
 const peers = computed(() => (props.state.status === 'resolving' ? props.state.peers : 0))
@@ -63,7 +66,7 @@ const symbol = computed(() =>
         <component :is="symbol" :size="21" />
       </span>
       <div class="magnet-heading">
-        <h2>{{ heading }}</h2>
+        <h2 :class="{ direct: resolving?.direct }" aria-live="polite">{{ heading }}</h2>
         <p class="magnet-name" :title="state.name">{{ state.name }}</p>
       </div>
     </header>

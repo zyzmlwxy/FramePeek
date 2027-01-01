@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 apk=${1:?用法：scripts/verify-apk.sh 文件.apk}
-"${ANDROID_HOME:?未配置 Android SDK}/build-tools/37.0.0/apksigner" verify --verbose --print-certs "$apk"
+tools="${ANDROID_HOME:?未配置 Android SDK}/build-tools/37.0.0"
+"$tools/apksigner" verify --verbose --print-certs "$apk"
+permissions=$("$tools/aapt2" dump permissions "$apk")
+for name in INTERNET ACCESS_NETWORK_STATE; do
+  grep -Fx "uses-permission: name='android.permission.$name'" <<< "$permissions" || {
+    echo "APK 缺少权限 android.permission.$name" >&2
+    exit 1
+  }
+done
 # Check CRCs, required entries, ABI directories and actual ELF headers.
 node --input-type=module - "$apk" <<'JS'
 import assert from 'node:assert/strict'
