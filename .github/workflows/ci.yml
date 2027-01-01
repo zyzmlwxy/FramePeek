@@ -114,6 +114,7 @@ jobs:
             pnpm-lock.yaml
             src-tauri/Cargo.lock
             scripts/setup-android.sh
+            scripts/env.sh
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: bash scripts/setup-android.sh
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3

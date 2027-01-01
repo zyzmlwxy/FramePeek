@@ -19,7 +19,9 @@ before(async () => {
   const executablePath = process.env.CHROME_PATH || process.env.PATH.split(delimiter)
     .flatMap((dir) => ['google-chrome', 'chromium'].map((name) => join(dir, name)))
     .find(existsSync)
-  browser = await chromium.launch(executablePath ? { executablePath } : { channel: 'chrome' })
+  browser = await chromium.launch(executablePath || process.platform === 'linux'
+    ? { executablePath }
+    : { channel: 'chrome' })
 })
 
 after(async () => {
