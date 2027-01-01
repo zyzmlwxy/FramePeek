@@ -1016,6 +1016,33 @@ h1 {
   background: var(--accent-bg);
   color: var(--accent);
 }
+.failure-group {
+  display: flex;
+  align-items: baseline;
+  margin-top: 12px;
+  gap: 14px;
+  font-size: 13px;
+}
+.failure-group h3 {
+  flex-shrink: 0;
+  font-size: inherit;
+  font-weight: 600;
+}
+.failure-group ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--muted);
+}
+.failure-group strong {
+  color: var(--soft);
+  white-space: nowrap;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
 .magnet-actions {
   display: flex;
   flex-wrap: wrap;
@@ -1251,6 +1278,9 @@ body:has(.expanded) {
   overflow: hidden;
 }
 @media (min-width: 781px) {
+  .diagnostics .reading-stats {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
   .wide {
     grid-template-columns: 1fr;
   }

@@ -32,6 +32,7 @@ import {
 import { bytes, inspectMagnet, kind, rows, sample, type Collection, type Entry } from './media'
 import {
   cancelMagnet,
+  lookupFailure,
   native,
   resolveMagnet,
   supportsPeerFallback,
@@ -249,11 +250,7 @@ async function startLookup(
     if (id === epoch) applyCollection(collection, true)
   } catch (e) {
     if (id !== epoch) return
-    lookup.value = {
-      ...metadata,
-      status: 'failed',
-      message: e instanceof Error && e.message ? e.message : '解析失败，请稍后重试',
-    }
+    lookup.value = { ...metadata, status: 'failed', ...lookupFailure(e) }
   }
 }
 function cancelLookup() {
@@ -543,7 +540,7 @@ function drop(e: DragEvent) {
       </main>
       <footer :class="{ direct: usingDirect }">
         <ShieldCheck :size="15" />{{ status.lead }}<span class="dot"></span>{{ status.detail
-        }}<span class="push version">FramePeek 0.2.1</span>
+        }}<span class="push version">FramePeek 0.2.2</span>
       </footer>
       <dialog ref="menu" aria-label="选项" @click.self="menu?.close()">
         <div class="dialog-inner">
@@ -605,7 +602,7 @@ function drop(e: DragEvent) {
             <p>选择示例视频，点击时间轴或拖动后松开，查看对应时刻的插画。选择照片可直接查看示例图。</p>
             <h3>隐私</h3>
             <p v-if="native">
-              解析时会联系 DHT、Tracker 和节点，对方可见你的 IP 和资源标识。应用不请求媒体分片，不做种。取消或失败时，链接仅在内存中保留以供重试。
+              解析时会联系 DHT、Tracker 和节点，对方可见你的 IP 和资源标识。应用不请求媒体分片，不做种。取消或失败时，链接仅在内存中保留以供重试，诊断结果不写入历史。
             </p>
             <p v-else>网页版不连接 BT 网络。</p>
             <p>应用只在本机保存主题、模拟取帧范围<span v-if="fallbackSupported">和失败后直连设置</span>。</p>

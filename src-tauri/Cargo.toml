@@ -1,6 +1,6 @@
 [package]
 name = "framepeek"
-version = "0.2.1"
+version = "0.2.2"
 description = "FramePeek desktop and mobile host"
 authors = ["FramePeek contributors"]
 edition = "2021"

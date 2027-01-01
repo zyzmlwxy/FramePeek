@@ -21,8 +21,10 @@ Windows 10/11 x64 和 Android ARM64 共用 Vue 3 界面和 Rust 原生核心。T
 
 1. `magnet.rs` 独立检查 16 KiB 上限，选择首个有效的 v1 `btih`，支持十六进制和 Base32。含 `btih` 的混合链接可用，纯 v2 链接只能在前端识别标识。
 2. 先加入链接中的最多 8 个 `x.pe` 地址，再并发查询只读 IPv4 DHT 与链接内最多 12 个 HTTP(S) 或 UDP Tracker。候选地址经通道送入解析器，边发现边连接。
-3. `magnet.rs` 最多尝试 128 个不同地址，同时最多 8 个节点任务、2 个元数据传输。`peer.rs` 通过 TCP 和 BEP 10 协商 BEP 9 的 `ut_metadata`，按 16 KiB 分块请求。各来源独立组装，限制大小并校验块索引、长度和完整 `info` 的 SHA-1。首个校验成功的结果由 Tauri 以二进制返回。
+3. `magnet.rs` 在所有来源和两轮查找之间按地址去重，最多尝试 128 个不同地址，同时最多 8 个节点任务、2 个元数据传输。`peer.rs` 通过 TCP 和 BEP 10 协商 BEP 9 的 `ut_metadata`，按 16 KiB 分块请求。各来源独立组装，限制大小并校验块索引、长度和完整 `info` 的 SHA-1。首个校验成功的结果由 Tauri 以二进制返回。
 4. 整次解析最多等待 60 秒。成功、取消或超时会结束查找并关闭连接。客户端不发送媒体分片请求、不监听入站连接、不做种。
+
+如果扩展握手给出了有效的 `ut_metadata` 编号但缺少 `metadata_size`，`peer.rs` 先只请求第 0 个元数据块。响应中的 `total_size` 必须在 1 字节到 8 MiB 之间。验证块编号和长度后直接复用首块，只请求剩余块，仍须通过完整 SHA-1 校验。已声明但无效的大小直接拒绝。
 
 `magnet.ts` 接收 `discovering`、`connecting`、`metadata` 三阶段进度，`MagnetPanel.vue` 显示轮次、回复数、候选数和接收进度。100% 只在校验成功后上报。进度按单个来源的元数据计算，不含节点发现、并发重试等流量。
 
@@ -32,9 +34,11 @@ Windows 10/11 x64 和 Android ARM64 共用 Vue 3 界面和 Rust 原生核心。T
 
 ## 网络边界与故障定位
 
-- `discovery.rs` 使用带只读标志的随机目标 `find_node` 引导，再以 `get_peers` 查找分享者，不发送 `announce_peer`。首轮 DHT 未找到可用地址且接收端仍开放时重新引导，共至多两轮，每轮最多 12 秒。分别统计引导回复和后续查询回复。有效回复数不能代表在线分享者数量。
+- `discovery.rs` 使用带只读标志的随机目标 `find_node` 引导，再以 `get_peers` 查找分享者，不发送 `announce_peer`。首轮没有可用地址时重新引导。首轮有地址但所有候选在系统路由下均失败时，若时间和地址额度允许，也会补查新节点。两种情况共用最多两轮的限制，每轮最多 12 秒，补查不再向 Tracker 发送 announce。
 - `tracker.rs` 对给定 Tracker 执行一次 announce，验证地址并过滤返回的节点。HTTP(S) 客户端禁用应用层代理和重定向，固定已验证的目标地址。UDP 校验事务 ID。`bencode.rs` 只解析有上限的网络控制消息，与前端目录解析分开。
 - `net.rs` 过滤不可信 IPv4 目的地址，仅对 DNS 结果保留 TUN 的 `198.18.0.0/16` 映射例外。测试和 `local-fixtures` 只允许回环目的地址，关闭公网 DHT 和 Tracker 域名解析。
+
+`diagnostics.rs` 汇总本次 DHT 轮次和回复数、Tracker 有效回复数和链接中的可用 Tracker 数、去重后的候选地址数。系统路由和直连按原因分别统计连接、握手、接收和校验等失败次数。有效回复可能不含分享者，不能据此推断在线人数。失败时 `magnet.ts` 检查计数格式，交给 `MagnetPanel.vue` 展示。诊断不记录资源标识、地址、Tracker 凭据或对端提供的错误文本。
 
 ### BT 节点路由
 

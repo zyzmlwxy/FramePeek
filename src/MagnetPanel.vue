@@ -18,7 +18,7 @@ const active = computed(() => steps.findIndex((item) => item.key === resolving.v
 const step = computed(() => (active.value >= 0 ? steps[active.value] : steps[0]))
 const percent = computed(() => {
   const state = resolving.value
-  if (!state || state.total <= 0) return null
+  if (state?.phase !== 'metadata' || state.total <= 0) return null
   return Math.min(100, Math.max(0, Math.floor((state.received / state.total) * 100)))
 })
 const amount = computed(() => {
@@ -45,11 +45,23 @@ const readingHint = computed(() => {
     ? '第 2 轮 · 重新查找分享者'
     : '第 1 轮 · 正在查找分享者'
 })
-const note = computed(() =>
-  searching.value
-    ? 'DHT 节点会帮助查找资源。找到分享者后，才能向对方请求目录。'
-    : '进度按单个节点提供的元数据计算，不含查找节点和重试所用流量。',
-)
+const note = computed(() => {
+  if (!searching.value) return '进度按单个节点提供的元数据计算，不含查找节点和重试所用流量。'
+  if (round.value === 2) return '首轮未取得目录，正在通过 DHT 查找新的分享者地址。'
+  return 'DHT 节点会帮助查找资源。找到分享者后，才能向对方请求目录。'
+})
+const diagnostics = computed(() => props.state.status === 'failed' ? props.state.diagnostics : undefined)
+const failures = computed(() => {
+  const stats = diagnostics.value
+  if (!stats) return []
+  return [
+    { label: '系统路由', counts: stats.system },
+    { label: '直连重试', counts: stats.direct },
+  ].map(({ label, counts }) => ({
+    label,
+    entries: Object.entries(counts).filter(([, count]) => count > 0),
+  })).filter((group) => group.entries.length)
+})
 const message = computed(() =>
   props.state.status === 'failed' ? props.state.message : '解析已取消，未获取文件目录。',
 )
@@ -88,7 +100,7 @@ const symbol = computed(() =>
         </li>
       </ol>
       <div class="reading">
-        <span>{{ readingHint }}</span>
+        <span aria-live="polite">{{ readingHint }}</span>
         <strong v-if="percent !== null" class="reading-percent">{{ percent }}%</strong>
       </div>
       <div
@@ -141,9 +153,40 @@ const symbol = computed(() =>
 
     <template v-else>
       <p class="magnet-result" :class="state.status" :role="resultRole">{{ message }}</p>
+      <section v-if="diagnostics" class="diagnostics" aria-label="本次解析诊断">
+        <dl class="reading-stats">
+          <div>
+            <dt>DHT 查找</dt>
+            <dd>{{ diagnostics.dhtRound }} 轮</dd>
+          </div>
+          <div>
+            <dt>DHT 回复</dt>
+            <dd>{{ diagnostics.dhtReplies }} 次</dd>
+          </div>
+          <div>
+            <dt>有效 Tracker 回复</dt>
+            <dd v-if="diagnostics.trackers" title="有效回复数 / 链接中的 Tracker 数">
+              {{ diagnostics.trackerReplies }} / {{ diagnostics.trackers }}
+            </dd>
+            <dd v-else>链接未附带</dd>
+          </div>
+          <div>
+            <dt>候选地址（去重）</dt>
+            <dd>{{ diagnostics.peers }} 个</dd>
+          </div>
+        </dl>
+        <div v-for="group in failures" :key="group.label" class="failure-group">
+          <h3>{{ group.label }}</h3>
+          <ul :aria-label="group.label">
+            <li v-for="[reason, count] in group.entries" :key="reason">
+              {{ reason }} <strong>{{ count }} 次</strong>
+            </li>
+          </ul>
+        </div>
+      </section>
       <p class="metric-note">
         <Info :size="14" />
-        <span>链接仅保留在内存中，可直接重试。</span>
+        <span>{{ diagnostics ? '链接和诊断结果' : '链接' }}仅保留在内存中，可直接重试。</span>
       </p>
       <div class="magnet-actions">
         <button type="button" class="magnet-button accent" @click="emit('retry')">

@@ -19,11 +19,48 @@ export type Progress = {
   dhtReplies?: number
 }
 
+type Diagnostics = {
+  dhtRound: number
+  dhtReplies: number
+  peers: number
+  trackers: number
+  trackerReplies: number
+  system: Record<string, number>
+  direct: Record<string, number>
+}
+
+type LookupFailure = { message: string; diagnostics?: Diagnostics }
+
 export type Lookup = { name: string; hash: string } & (
   | ({ status: 'resolving'; id: number; fallback: boolean } & Progress)
-  | { status: 'failed'; message: string }
+  | ({ status: 'failed' } & LookupFailure)
   | { status: 'cancelled' }
 )
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isCount(value: unknown) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function isDiagnostics(value: unknown): value is Diagnostics {
+  if (!isRecord(value)) return false
+  const { dhtRound, dhtReplies, peers, trackers, trackerReplies, system, direct } = value
+  return [dhtRound, dhtReplies, peers, trackers, trackerReplies].every(isCount) &&
+    [system, direct].every((counts) => isRecord(counts) && Object.values(counts).every(isCount))
+}
+
+// Older hosts return just a message. Keep it usable even if counters are unavailable.
+export function lookupFailure(error: unknown): LookupFailure {
+  if (typeof error === 'string' && error) return { message: error }
+  if (isRecord(error) && typeof error.message === 'string' && error.message) {
+    const { message, diagnostics } = error
+    return isDiagnostics(diagnostics) ? { message, diagnostics } : { message }
+  }
+  return { message: '无法获取元数据，请稍后重试' }
+}
 
 export async function resolveMagnet(
   link: string,
@@ -33,12 +70,7 @@ export async function resolveMagnet(
 ): Promise<Collection> {
   if (!native) throw new Error('请使用 Windows 或 Android 客户端解析磁力链接')
   const progress = new Channel<Progress>(onProgress)
-  let raw: ArrayBuffer | number[]
-  try {
-    raw = await invoke('resolve_magnet', { link, id, progress, fallbackPeers })
-  } catch (err) {
-    throw new Error(typeof err === 'string' ? err : '无法获取元数据，请稍后重试')
-  }
+  const raw = await invoke<ArrayBuffer | number[]>('resolve_magnet', { link, id, progress, fallbackPeers })
   try {
     return parseMetadata(new Uint8Array(raw))
   } catch {

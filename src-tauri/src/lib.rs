@@ -1,6 +1,7 @@
 #[cfg(any(target_os = "android", test))]
 mod android_direct;
 mod bencode;
+mod diagnostics;
 #[cfg(windows)]
 mod direct;
 mod discovery;
@@ -46,7 +47,7 @@ async fn resolve_magnet(
     fallback_peers: Option<bool>,
     progress: Channel<magnet::Progress>,
     active: tauri::State<'_, Active>,
-) -> Result<Response, String> {
+) -> Result<Response, diagnostics::Failure> {
     let fallback = fallback_peers.unwrap_or(false) && supports_peer_fallback();
     let cancelled = active.start(id);
     let result = tokio::select! {

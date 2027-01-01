@@ -87,14 +87,14 @@ function mockNative(metadata) {
       if (command === 'supports_peer_fallback') return true
       const { progress, ...request } = args
       window.calls.push({ command, ...request })
-      if (command === 'cancel_magnet') return window.lookup.cancel('已取消解析')
+      if (command === 'cancel_magnet') return window.lookup.reject('已取消解析')
       if (command !== 'resolve_magnet') throw new Error(command)
       return new Promise((resolve, reject) => {
         window.lookup = {
-          cancel: reject,
+          reject,
           finish: () => resolve(new TextEncoder().encode(metadata).buffer),
-          report: (direct) => progress.onmessage({
-            phase: 'metadata', peers: 1, received: 1, total: 2, direct,
+          report: (direct, update = {}) => progress.onmessage({
+            phase: 'metadata', peers: 1, received: 1, total: 2, direct, ...update,
           }),
         }
       })
@@ -166,6 +166,63 @@ for (const mobile of [false, true]) {
     await page.reload()
     await settings.click()
     assert.equal(await fallback.isChecked(), false)
+  })
+
+  test(`模拟 ${mobile ? '手机' : '桌面'} IPC，第二轮查找与失败诊断只属于当前请求`, async (t) => {
+    const viewport = mobile ? { width: 360, height: 800 } : { width: 1230, height: 830 }
+    const page = await openPage(t, viewport, mockNative)
+    const report = page.getByLabel('本次解析诊断')
+    const retry = page.getByRole('button', { name: '重试' })
+    const progress = page.getByRole('progressbar')
+    const storage = () => page.evaluate(() => [Object.entries(localStorage), Object.entries(sessionStorage)])
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    await page.getByRole('checkbox', { name: '失败后尝试直连' }).check()
+    await page.getByRole('button', { name: '完成' }).click()
+    const saved = await storage()
+    await page.getByLabel('磁力链接').fill(magnet)
+    await page.getByRole('button', { name: /^解析/ }).click()
+    await page.evaluate(() => window.lookup.report(false))
+    assert.equal(await progress.getAttribute('aria-valuenow'), '50')
+    await page.evaluate(() => window.lookup.report(false, {
+      phase: 'discovering', dhtRound: 2, dhtReplies: 17,
+    }))
+    await page.getByText('第 2 轮 · 重新查找分享者').waitFor()
+    assert.equal(await progress.getAttribute('aria-valuenow'), null)
+    assert.match(await page.locator('[aria-current="step"]').innerText(), /搜索节点/)
+    await page.evaluate(() => window.lookup.report(true))
+    await page.evaluate(() => window.lookup.reject({
+      message: '未能获取有效目录',
+      diagnostics: {
+        dhtRound: 2, dhtReplies: 17, peers: 4, trackers: 3, trackerReplies: 1,
+        system: { 连接被拒绝: 3, 握手超时: 1 },
+        direct: { 元数据校验失败: 2, 握手超时: 2 },
+      },
+    }))
+    await page.getByRole('alert').filter({ hasText: '未能获取有效目录' }).waitFor()
+    assert.deepEqual(await report.locator('dd').allInnerTexts(), ['2 轮', '17 次', '1 / 3', '4 个'])
+    assert.match(await report.getByLabel('系统路由').innerText(), /连接被拒绝 3 次\s+握手超时 1 次/)
+    assert.match(await report.getByLabel('直连重试').innerText(), /元数据校验失败 2 次\s+握手超时 2 次/)
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    assert.deepEqual(await storage(), saved)
+
+    await retry.click()
+    assert.equal(await report.count(), 0)
+    await page.getByRole('button', { name: '取消解析' }).click()
+    await page.getByRole('heading', { name: '已取消解析' }).waitFor()
+    assert.equal(await report.count(), 0)
+    await retry.click()
+    await page.evaluate(() => window.lookup.reject({
+      message: '未找到分享者',
+      diagnostics: {
+        dhtRound: 2, dhtReplies: 0, peers: 0, trackers: 0, trackerReplies: 0, system: {}, direct: {},
+      },
+    }))
+    await report.waitFor()
+    assert.equal(await report.locator('li').count(), 0)
+    await retry.click()
+    await page.evaluate(() => window.lookup.reject('旧版错误消息'))
+    await page.getByRole('alert').filter({ hasText: '旧版错误消息' }).waitFor()
+    assert.equal(await report.count(), 0)
   })
 }
 

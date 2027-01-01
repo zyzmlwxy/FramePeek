@@ -1,4 +1,5 @@
 use crate::{
+    diagnostics::{Diagnostics, Failure},
     discovery,
     net::{allowed, PeerRoute},
     peer, tracker,
@@ -19,12 +20,14 @@ use url::Url;
 const INVALID: &str = "未找到有效的 BT 资源标识，请检查磁力链接";
 const V2: &str = "暂不支持纯 BT v2 磁力链接，请改用 .torrent 文件或含 btih 的链接";
 const MAX_PEERS: usize = 128;
+const CONNECTIONS: usize = 8;
+const TRANSFERS: usize = 2;
 const LOOKUP_LIMIT: Duration = Duration::from_secs(60);
 const FALLBACK_LIMIT: Duration = Duration::from_secs(15);
 
 fn new_peer_id() -> [u8; 20] {
     let mut id: [u8; 20] = rand::random();
-    id[..8].copy_from_slice(b"-FP0201-");
+    id[..8].copy_from_slice(b"-FP0202-");
     id
 }
 
@@ -98,38 +101,47 @@ fn parse(input: &str) -> Result<Magnet, &'static str> {
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Progress {
-    phase: &'static str,
+    pub(crate) phase: &'static str,
     pub(crate) direct: bool,
     peers: usize,
-    dht_round: u8,
+    pub(crate) dht_round: u8,
     dht_replies: usize,
     received: usize,
     total: usize,
 }
 
 async fn discover(
-    input: Magnet,
+    input: &mut Magnet,
     peer_id: [u8; 20],
     tx: mpsc::Sender<SocketAddrV4>,
+    routers: &[&str],
+    stats: discovery::Stats,
     report: impl Fn(discovery::Stats),
+    tracker_replies: &mut usize,
 ) -> discovery::Stats {
     let hash = input.hash;
-    for addr in input.direct {
+    // Drain both sources exactly once. Only DHT has a second round.
+    for addr in input.direct.drain(..) {
         if tx.send(addr).await.is_err() {
-            return discovery::Stats::default();
+            return stats;
         }
     }
-    let dht = discovery::dht(hash, tx.clone(), report);
-    let trackers = stream::iter(input.trackers).for_each_concurrent(4, |url| {
-        let sender = tx.clone();
-        async move {
-            let _ = timeout(
-                Duration::from_secs(10),
-                tracker::announce(url, hash, peer_id, sender),
-            )
-            .await;
+    let dht = discovery::search(stats, hash, &tx, routers, discovery::ROUND_TIMEOUT, report);
+    let trackers = async {
+        let mut jobs = stream::iter(input.trackers.drain(..))
+            .map(|url| {
+                timeout(
+                    Duration::from_secs(10),
+                    tracker::announce(url, hash, peer_id, tx.clone()),
+                )
+            })
+            .buffer_unordered(4);
+        while let Some(result) = jobs.next().await {
+            if matches!(result, Ok(Ok(()))) {
+                *tracker_replies += 1;
+            }
         }
-    });
+    };
     let (dht_result, _) = tokio::join!(dht, trackers);
     dht_result
 }
@@ -161,8 +173,15 @@ pub(crate) async fn resolve(
     input: &str,
     fallback: bool,
     notify: impl Fn(Progress) + Sync,
-) -> Result<Vec<u8>, String> {
-    resolve_with(input, fallback, notify, PeerRoute::direct).await
+) -> Result<Vec<u8>, Failure> {
+    resolve_with(
+        input,
+        fallback,
+        notify,
+        PeerRoute::direct,
+        discovery::routers(),
+    )
+    .await
 }
 
 // A selector allows loopback tests to exercise both phases without ever
@@ -172,18 +191,19 @@ pub(crate) async fn resolve_with(
     fallback: bool,
     notify: impl Fn(Progress) + Sync,
     select_direct: impl FnOnce() -> Result<PeerRoute, &'static str>,
-) -> Result<Vec<u8>, String> {
-    let input = parse(input)?;
+    routers: &[&str],
+) -> Result<Vec<u8>, Failure> {
+    let mut input = parse(input)?;
     let hash = input.hash;
     let peer_id = new_peer_id();
-    let (tx, mut rx) = mpsc::channel(128);
-    let has_trackers = !input.trackers.is_empty();
-    let mut discovering = true;
+    let mut diagnosis = Diagnostics {
+        trackers: input.trackers.len(),
+        ..Default::default()
+    };
     let mut stats = discovery::Stats::default();
-    let mut more_peers = true;
     let mut seen = HashSet::new();
     let mut candidates = Vec::new();
-    let slots = Semaphore::new(2);
+    let slots = Semaphore::new(TRANSFERS);
     let status = Mutex::new(Progress {
         phase: "discovering",
         direct: false,
@@ -194,15 +214,14 @@ pub(crate) async fn resolve_with(
         total: 0,
     });
     notify(*status.lock().unwrap());
-    let discovery = discover(input, peer_id, tx, |stats| {
+    let report_dht = |stats: discovery::Stats| {
         let mut p = status.lock().unwrap();
+        p.dht_round = stats.round;
+        p.dht_replies = stats.replies;
         if p.phase == "discovering" {
-            p.dht_round = stats.round;
-            p.dht_replies = stats.replies;
             notify(*p);
         }
-    });
-    tokio::pin!(discovery);
+    };
     let report = |n: usize, total: usize| {
         let mut p = status.lock().unwrap();
         // Avoid dozens of IPC calls per second on a large torrent.
@@ -223,30 +242,48 @@ pub(crate) async fn resolve_with(
         });
         Ok(bytes)
     };
-    let mut pending = FuturesUnordered::new();
     let end = Instant::now() + LOOKUP_LIMIT;
     let deadline = sleep_until(end);
     let reserve = sleep_until(end - FALLBACK_LIMIT);
     tokio::pin!(deadline, reserve);
-    loop {
-        tokio::select! {
-            // Reserve a bounded second phase only if no metadata transfer
-            // has started. Don't interrupt a slow but working connection.
-            _ = &mut reserve, if !candidates.is_empty()
-                && status.lock().unwrap().total == 0 => break,
-            _ = &mut deadline => {
-                return Err(if seen.is_empty() {
-                    "查找节点超时，请检查网络或改用 .torrent 文件"
-                } else {
-                    "已找到节点，但 60 秒内未取得校验通过的目录。请重试或改用 .torrent 文件"
-                }.to_owned());
-            }
-            responded = &mut discovery, if discovering => {
-                discovering = false;
-                stats = responded;
-            },
-            candidate = rx.recv(), if more_peers && pending.len() < 8 => {
-                if let Some(addr) = candidate {
+    'system: loop {
+        let (tx, mut rx) = mpsc::channel(MAX_PEERS);
+        let discovery = discover(
+            &mut input,
+            peer_id,
+            tx,
+            routers,
+            stats,
+            report_dht,
+            &mut diagnosis.tracker_replies,
+        );
+        tokio::pin!(discovery);
+        let mut discovering = true;
+        let mut more_peers = true;
+        let mut pending = FuturesUnordered::new();
+        while more_peers || !pending.is_empty() {
+            tokio::select! {
+                _ = &mut deadline => {
+                    diagnosis.system.expired(pending.len());
+                    break 'system;
+                }
+                // Don't interrupt an active metadata transfer to reserve time for fallback.
+                _ = &mut reserve, if !candidates.is_empty() && slots.available_permits() == TRANSFERS => {
+                    // A peer may have acquired a slot during this select poll.
+                    if slots.available_permits() == TRANSFERS {
+                        diagnosis.system.expired(pending.len());
+                        break 'system;
+                    }
+                }
+                responded = &mut discovery, if discovering => {
+                    discovering = false;
+                    stats = responded;
+                }
+                candidate = rx.recv(), if more_peers && pending.len() < CONNECTIONS => {
+                    let Some(addr) = candidate else {
+                        more_peers = false;
+                        continue;
+                    };
                     if !allowed(addr) || !seen.insert(addr) {
                         continue;
                     }
@@ -264,35 +301,52 @@ pub(crate) async fn resolve_with(
                         notify(*p);
                     }
                     pending.push(peer::fetch(PeerRoute::System, addr, hash, peer_id, &slots, report));
-                } else {
-                    more_peers = false;
                 }
-            }
-            Some(result) = pending.next(), if !pending.is_empty() => {
-                if let Ok(bytes) = result {
-                    return complete(bytes);
+                Some(result) = pending.next(), if !pending.is_empty() => {
+                    match result {
+                        Ok(bytes) => return complete(bytes),
+                        Err(reason) => diagnosis.system.record(reason),
+                    }
                 }
             }
         }
-        if !more_peers && pending.is_empty() {
+        // A valid DHT address isn't necessarily a working metadata source.
+        // At this point discovery, the address queue and all peer attempts
+        // have drained. Resume DHT only if the first round left one unused.
+        let cutoff = if fallback { end - FALLBACK_LIMIT } else { end };
+        if stats.round != 1 || seen.len() >= MAX_PEERS || Instant::now() >= cutoff {
             break;
         }
+        tokio::task::yield_now().await;
+        let mut p = status.lock().unwrap();
+        p.phase = "discovering";
+        p.received = 0;
+        p.total = 0;
+    }
+    let last = *status.lock().unwrap();
+    diagnosis.dht_round = last.dht_round;
+    diagnosis.dht_replies = last.dht_replies;
+    diagnosis.peers = seen.len();
+    if Instant::now() >= end {
+        return Err(diagnosis.failure("解析已达到 60 秒上限，请重试或改用 .torrent 文件。"));
     }
     if seen.is_empty() {
-        return Err(no_peers(stats, has_trackers));
+        let message = no_peers(stats, diagnosis.trackers != 0);
+        return Err(diagnosis.failure(message));
     }
     if !candidates.is_empty() {
-        // Drop competing system sockets before switching. Never run DHT or
-        // trackers again, and give a pending cancellation priority.
-        drop(pending);
-        drop(rx);
+        // All system sockets have been dropped. Never repeat discovery or
+        // start another route if cancellation is pending.
         tokio::task::yield_now().await;
-        let route = select_direct().map_err(|reason| {
-            format!(
-                "系统路由未能从 {} 个候选分享者获取目录。{reason}。",
-                candidates.len()
-            )
-        })?;
+        let route = match select_direct() {
+            Ok(route) => route,
+            Err(reason) => {
+                return Err(diagnosis.failure(format!(
+                    "系统路由未能从 {} 个候选分享者获取目录。{reason}。",
+                    seen.len()
+                )))
+            }
+        };
         let peer_id = new_peer_id();
         {
             let mut p = status.lock().unwrap();
@@ -302,34 +356,34 @@ pub(crate) async fn resolve_with(
             p.total = 0;
             notify(*p);
         }
-        let retries = stream::iter(candidates)
+        let mut retries = stream::iter(candidates)
             .map(|addr| peer::fetch(route, addr, hash, peer_id, &slots, report))
-            .buffer_unordered(8);
-        let retry = async {
-            tokio::pin!(retries);
-            while let Some(result) = retries.next().await {
-                if let Ok(bytes) = result {
-                    return Some(bytes);
+            .buffer_unordered(CONNECTIONS);
+        let retry_end = end.min(Instant::now() + FALLBACK_LIMIT);
+        let mut remaining = seen.len();
+        loop {
+            match timeout_at(retry_end, retries.next()).await {
+                Ok(Some(Ok(bytes))) => return complete(bytes),
+                Ok(Some(Err(reason))) => {
+                    remaining -= 1;
+                    diagnosis.direct.record(reason);
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    diagnosis.direct.expired(remaining.min(CONNECTIONS));
+                    break;
                 }
             }
-            None
-        };
-        if let Ok(Some(bytes)) = timeout_at(end.min(Instant::now() + FALLBACK_LIMIT), retry).await {
-            return complete(bytes);
         }
-        return Err(format!(
+        return Err(diagnosis.failure(format!(
             "发现 {} 个候选分享者，系统路由和直连均未取得校验通过的目录。请稍后重试或改用 .torrent 文件。",
             seen.len()
-        ));
+        )));
     }
-    Err(if status.lock().unwrap().total == 0 {
-        format!(
-            "尝试连接了 {} 个候选分享者，但没有建立元数据连接。请稍后重试或改用 .torrent 文件。",
-            seen.len()
-        )
-    } else {
-        "未能获取完整且校验通过的元数据。请重试或改用 .torrent 文件".into()
-    })
+    Err(diagnosis.failure(format!(
+        "已尝试 {} 个候选分享者，未能取得校验通过的目录。请稍后重试或改用 .torrent 文件。",
+        seen.len()
+    )))
 }
 
 #[cfg(test)]

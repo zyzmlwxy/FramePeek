@@ -125,7 +125,7 @@ async fn cancelling_pending_metadata_requests_allows_retry_on_the_same_link() {
     let client = async {
         tokio::select! {
             _ = cancelled => {},
-            _ = magnet::resolve_with(&link, true, |_| {}, never_direct) => panic!("expected cancellation"),
+            _ = magnet::resolve_with(&link, true, |_| {}, never_direct, &[]) => panic!("expected cancellation"),
         }
         let retry = active.start(2);
         active.clear(1); // Delayed cleanup of the first command.
@@ -199,16 +199,22 @@ fn never_direct() -> Result<PeerRoute, &'static str> {
 async fn fallback_requires_consent_and_a_candidate() {
     let (listener, link, _, _) = fixture().await;
     for invalid in ["magnet:?xt=invalid", link.split('&').next().unwrap()] {
-        let result = magnet::resolve_with(invalid, true, |_| {}, never_direct).await;
+        let result = magnet::resolve_with(invalid, true, |_| {}, never_direct, &[]).await;
         assert!(result.is_err());
     }
-    let client = magnet::resolve_with(&link, false, |p| assert!(!p.direct), never_direct);
+    let client = magnet::resolve_with(&link, false, |p| assert!(!p.direct), never_direct, &[]);
     let ((), result) = timeout(Duration::from_secs(4), async {
         tokio::join!(reject_handshake(&listener), client)
     })
     .await
     .unwrap();
-    assert!(result.unwrap_err().contains("没有建立元数据连接"));
+    let data = result.unwrap_err().diagnostics.unwrap();
+    assert_eq!(data.peers, 1);
+    assert_eq!(
+        data.system
+            .count(crate::peer::Failure::HandshakeInterrupted),
+        1
+    );
 }
 
 #[tokio::test]
@@ -216,7 +222,7 @@ async fn one_failed_candidate_does_not_switch_other_working_system_connections()
     let (first, mut link, hash, info) = fixture().await;
     let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
     link.push_str(&format!("&x.pe={}", second.local_addr().unwrap()));
-    let client = magnet::resolve_with(&link, true, |p| assert!(!p.direct), never_direct);
+    let client = magnet::resolve_with(&link, true, |p| assert!(!p.direct), never_direct, &[]);
     let remote = async {
         reject_handshake(&first).await;
         serve(&second, hash, &info, info.len()).await;
@@ -244,6 +250,7 @@ async fn fallback_reuses_tracker_candidate_for_verified_metadata_only() {
         true,
         |p| events.lock().unwrap().push(p.direct),
         || Ok(PeerRoute::System), // Both passes must stay on loopback.
+        &[],
     );
     let remote = async {
         let (mut http, _) = tracker.accept().await.unwrap();
@@ -276,20 +283,26 @@ async fn fallback_reuses_tracker_candidate_for_verified_metadata_only() {
 #[tokio::test]
 async fn unavailable_direct_network_stops_without_opening_another_socket() {
     let (listener, link, _, _) = fixture().await;
-    let client = magnet::resolve_with(&link, true, |p| assert!(!p.direct), || Err("无可用网络"));
+    let client = magnet::resolve_with(
+        &link,
+        true,
+        |p| assert!(!p.direct),
+        || Err("无可用网络"),
+        &[],
+    );
     let ((), result) = timeout(Duration::from_secs(4), async {
         tokio::join!(reject_handshake(&listener), client)
     })
     .await
     .unwrap();
-    assert!(result.unwrap_err().contains("无可用网络"));
+    assert!(result.unwrap_err().message.contains("无可用网络"));
 }
 
 #[tokio::test]
 async fn direct_retry_rejects_a_bad_hash_and_stops_after_one_pass() {
     let (listener, link, hash, mut info) = fixture().await;
     info[120] ^= 1;
-    let client = magnet::resolve_with(&link, true, |_| {}, || Ok(PeerRoute::System));
+    let client = magnet::resolve_with(&link, true, |_| {}, || Ok(PeerRoute::System), &[]);
     let remote = async {
         reject_handshake(&listener).await;
         serve(&listener, hash, &info, info.len()).await;
@@ -299,7 +312,16 @@ async fn direct_retry_rejects_a_bad_hash_and_stops_after_one_pass() {
     })
     .await
     .unwrap();
-    assert!(result.unwrap_err().contains("系统路由和直连均未取得"));
+    let error = result.unwrap_err();
+    assert!(error.message.contains("系统路由和直连均未取得"));
+    let data = error.diagnostics.unwrap();
+    assert_eq!(data.peers, 1);
+    assert_eq!(
+        data.system
+            .count(crate::peer::Failure::HandshakeInterrupted),
+        1
+    );
+    assert_eq!(data.direct.count(crate::peer::Failure::HashMismatch), 1);
 }
 
 #[tokio::test]
@@ -311,7 +333,7 @@ async fn cancelling_during_fallback_closes_the_retry_socket() {
         tokio::select! {
             biased;
             _ = cancelled => {},
-            _ = magnet::resolve_with(&link, true, |_| {}, || Ok(PeerRoute::System)) => panic!("expected cancellation"),
+            _ = magnet::resolve_with(&link, true, |_| {}, || Ok(PeerRoute::System), &[]) => panic!("expected cancellation"),
         }
     };
     let remote = async {
@@ -327,3 +349,6 @@ async fn cancelling_during_fallback_closes_the_retry_socket() {
     .await
     .unwrap();
 }
+
+#[cfg(any(windows, target_os = "linux", target_os = "android"))]
+mod recovery;
