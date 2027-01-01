@@ -1,0 +1,31 @@
+name: FramePeek frontend
+description: 安装锁定的前端依赖并读取产物版本
+outputs:
+  version:
+    description: 应用版本
+    value: ${{ steps.app.outputs.version }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: 24
+        package-manager-cache: false
+    - uses: pnpm/action-setup@9bbca1e9dc2902adb87e8780fe5c98796985a62d # v6.1.1
+      with:
+        cache: true
+    - run: pnpm install --frozen-lockfile
+      shell: bash
+    - id: app
+      shell: bash
+      run: |
+        node <<'JS' >> "$GITHUB_OUTPUT"
+        const { version } = require('./package.json')
+        const cargo = require('node:fs').readFileSync('src-tauri/Cargo.toml', 'utf8')
+        if (!/^\d+\.\d+\.\d+$/.test(version) ||
+            require('./src-tauri/tauri.conf.json').version !== version ||
+            cargo.match(/^version\s*=\s*"([^"]+)"/m)?.[1] !== version) {
+          throw Error('请检查 package.json、tauri.conf.json 和 Cargo.toml 的版本号')
+        }
+        console.log('version=' + version)
+        JS
