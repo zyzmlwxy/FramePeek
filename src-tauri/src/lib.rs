@@ -1,20 +1,6 @@
-#[cfg(any(target_os = "android", test))]
-mod android_direct;
-mod bencode;
-mod diagnostics;
-#[cfg(windows)]
-mod direct;
-mod discovery;
-mod magnet;
-mod net;
 mod online;
-mod peer;
-#[cfg(test)]
-mod tests;
-mod tracker;
 
 use std::sync::Mutex;
-use tauri::ipc::{Channel, Response};
 use tokio::sync::oneshot;
 
 #[derive(Default)]
@@ -35,47 +21,21 @@ impl Active {
         }
     }
 
-    // Both lookup modes occupy the same slot. Cancelling or replacing a
-    // request drops its network future, including any pending response body.
-    async fn run<T, E: From<&'static str>>(
+    // A new query or cancellation drops the response body and network future.
+    async fn run<T>(
         &self,
         id: u32,
-        lookup: impl std::future::Future<Output = Result<T, E>>,
-    ) -> Result<T, E> {
+        lookup: impl std::future::Future<Output = Result<T, &'static str>>,
+    ) -> Result<T, &'static str> {
         let cancelled = self.start(id);
         let result = tokio::select! {
             biased;
-            _ = cancelled => Err("已取消解析".into()),
+            _ = cancelled => Err("已取消查询"),
             result = lookup => result,
         };
         self.clear(id);
         result
     }
-}
-
-#[tauri::command]
-fn supports_peer_fallback() -> bool {
-    cfg!(any(windows, target_os = "android")) && !cfg!(feature = "local-fixtures")
-}
-
-#[tauri::command]
-async fn resolve_magnet(
-    link: String,
-    id: u32,
-    fallback_peers: Option<bool>,
-    progress: Channel<magnet::Progress>,
-    active: tauri::State<'_, Active>,
-) -> Result<Response, diagnostics::Failure> {
-    let fallback = fallback_peers.unwrap_or(false) && supports_peer_fallback();
-    active
-        .run(
-            id,
-            magnet::resolve(&link, fallback, |p| {
-                let _ = progress.send(p);
-            }),
-        )
-        .await
-        .map(Response::new)
 }
 
 #[tauri::command]
@@ -96,12 +56,7 @@ fn cancel_magnet(id: u32, active: tauri::State<'_, Active>) {
 pub fn run() {
     tauri::Builder::default()
         .manage(Active::default())
-        .invoke_handler(tauri::generate_handler![
-            resolve_magnet,
-            lookup_online,
-            cancel_magnet,
-            supports_peer_fallback
-        ])
+        .invoke_handler(tauri::generate_handler![lookup_online, cancel_magnet])
         .run(tauri::generate_context!())
         .expect("failed to run FramePeek");
 }

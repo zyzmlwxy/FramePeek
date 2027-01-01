@@ -1,9 +1,8 @@
 //! Whatslink provides an unverified summary, never trusted torrent metadata.
-use data_encoding::HEXLOWER;
-use reqwest::{redirect, retry, Client, StatusCode};
+use data_encoding::{BASE32, HEXLOWER, HEXLOWER_PERMISSIVE};
+use reqwest::{redirect, retry, Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
-use url::Url;
 
 const API: &str = "https://whatslink.info/api/v1/link";
 const LIMIT: usize = 128 * 1024;
@@ -78,36 +77,52 @@ fn decode(bytes: &[u8]) -> Result<Summary> {
 fn query_url(hash: &str) -> Result<Url> {
     // Rebuild the only accepted query from binary BTIH. A caller cannot supply
     // an arbitrary URL, tracker credentials, display name or peer addresses.
-    let hash = crate::magnet::v1_hash(hash)
-        .ok_or("在线解析需要有效的 BT v1 标识，纯 v2 链接请改用 .torrent 文件。")?;
+    const BAD_ID: &str = "请输入包含有效 BT v1 标识的磁力链接。";
+    let hash: [u8; 20] = match hash.len() {
+        40 => HEXLOWER_PERMISSIVE.decode(hash.as_bytes()),
+        32 => BASE32.decode(&hash.as_bytes().to_ascii_uppercase()),
+        _ => return Err(BAD_ID),
+    }
+    .ok()
+    .and_then(|bytes| bytes.try_into().ok())
+    .ok_or(BAD_ID)?;
     let uri = format!("magnet:?xt=urn:btih:{}", HEXLOWER.encode(&hash));
     Url::parse_with_params(API, [("url", uri)]).map_err(|_| INVALID)
 }
 
 pub(crate) async fn lookup(hash: &str) -> Result<Summary> {
     if cfg!(any(test, feature = "local-fixtures")) {
-        return Err("本地测试模式不访问在线解析服务。");
+        return Err("本地测试模式不访问在线查询服务。");
     }
     request(query_url(hash)?).await
 }
 
 fn transport_error(err: reqwest::Error) -> &'static str {
     if err.is_timeout() {
-        "在线解析超时，请稍后重试。"
+        "在线查询超时，请稍后重试。"
     } else {
-        "无法连接在线解析服务，请检查网络后重试。"
+        "无法连接在线查询服务，请检查网络后重试。"
     }
 }
 
-async fn request(url: Url) -> Result<Summary> {
-    let client = Client::builder()
-        .https_only(!cfg!(test))
+fn client() -> reqwest::ClientBuilder {
+    Client::builder()
+        .https_only(true)
         .redirect(redirect::Policy::none())
         .retry(retry::never())
         .timeout(TIMEOUT)
         .user_agent(concat!("FramePeek/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(transport_error)?;
+}
+
+async fn request(url: Url) -> Result<Summary> {
+    let builder = client();
+    #[cfg(test)]
+    let builder = {
+        // Only in-process HTTP fixtures may use plaintext, never a proxy.
+        assert_eq!(url.host_str(), Some("127.0.0.1"));
+        builder.no_proxy().https_only(false)
+    };
+    let client = builder.build().map_err(transport_error)?;
     let mut response = client
         .get(url)
         .header("Accept", "application/json")
@@ -121,6 +136,16 @@ async fn request(url: Url) -> Result<Summary> {
         StatusCode::TOO_MANY_REQUESTS => return Err("在线服务查询次数已达上限，请稍后重试。"),
         StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => return Err("在线服务拒绝了本次查询。"),
         _ => return Err("在线服务暂不可用，请稍后重试。"),
+    }
+    // Reject interstitials, login pages and other non-JSON responses.
+    let is_json = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"));
+    if !is_json {
+        return Err(INVALID);
     }
     if response.content_length().is_some_and(|n| n > LIMIT as u64) {
         return Err(TOO_LARGE);

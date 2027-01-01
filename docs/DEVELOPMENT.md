@@ -16,7 +16,7 @@ source scripts/env.sh
 
 - 新终端只需再次执行 `source scripts/env.sh`。脚本不修改登录配置，Node 和 pnpm 的安装位置在用户目录下。
 - 镜像已有系统包时可加 `--skip-system`。缺少 sudo 和 WebKitGTK 时，可在宿主机用该参数开发前端，在有系统包的 Ubuntu 容器或 Actions 的 Rust 任务中跑原生检查。`pkg-config --modversion webkit2gtk-4.1` 可确认环境。
-- 前端用 `pnpm dev`，桌面联调用 `pnpm tauri dev --features local-fixtures`。后者需要图形会话，仅允许回环地址，不访问在线服务。联调 BT 前先在设置中选择 BT。在线摘要用模拟 IPC 验证，见 [测试指南](TESTING.md)。
+- 运行 `pnpm dev` 在浏览器中体验内置示例。桌面联调用 `pnpm tauri dev --features local-fixtures`，需要图形会话。此特性禁用公网查询。在线结果用模拟 IPC 和回环 HTTP 服务验证，见[测试指南](TESTING.md)。交付构建使用默认特性。
 - 保留 `pnpm-lock.yaml` 和 `src-tauri/Cargo.lock`。升级依赖时检查实际锁文件差异，重新验证网页、Windows 和 Android。Rust stable 会滚动更新，Runner 与 SDK 补丁也可能变化，排查时记录日志中的工具版本。
 
 ## 平台构建
@@ -42,7 +42,7 @@ pnpm tauri build --ci --no-bundle --target x86_64-pc-windows-msvc -- --locked
 bash scripts/setup-cloud.sh --android
 source scripts/env.sh --android
 pnpm tauri android init --ci --skip-targets-install
-pnpm tauri android build --ci --debug --apk --target aarch64 -- --locked
+bash scripts/build-android.sh
 find src-tauri/gen/android/app/build/outputs/apk -name '*-debug.apk' -type f
 ```
 
@@ -50,11 +50,11 @@ find src-tauri/gen/android/app/build/outputs/apk -name '*-debug.apk' -type f
 - [Android 脚本](../scripts/setup-android.sh) 复用 `ANDROID_HOME`，默认为 `$HOME/Android/Sdk`。缺少命令行工具时下载并校验 Google 官方 Linux 包。首次运行按提示阅读并接受 SDK 许可，CI 自动处理所需组件的许可。
 - Tauri 2.13.1 的库和应用模板分别使用 API 36 和 37。安装 Platform 36、37.0，Build Tools 36.0.0、37.0.0，platform-tools、NDK r29（29.0.14206865）和 Rust 目标 `aarch64-linux-android`。环境脚本设置 `NDK_HOME`。
 - 首次检出或重新生成工程时运行 `android init`，平时可直接构建。对上面找到的 APK 执行 `bash scripts/verify-apk.sh 文件路径.apk`。不提交 `src-tauri/gen/`、Gradle 缓存、密钥或本机配置。调试签名随 Runner 变化。
-- `src-tauri/build.rs` 在构建时为生成的 Android 清单添加 `android.permission.ACCESS_NETWORK_STATE` 普通权限，供直连重试时读取网络状态。无需手改生成工程，APK 校验脚本会检查最终声明。
+- [验收包构建脚本](../scripts/build-android.sh)临时添加调试清单，移除 Tauri 开发服务器使用的局域网权限和旧版网络状态权限，禁用明文流量。构建结束后恢复开发环境。验收包仅申请 `INTERNET` 系统权限。若存在自定义调试清单，脚本会停止以避免覆盖。
 - 在 Windows 上交叉构建 Android 时，如 NDK 链接报 `cannot find version script` 并出现乱码，改用纯英文的仓库和编译缓存路径，或为该 PowerShell 会话指定英文路径的 `CARGO_TARGET_DIR`。
 
 ## 自动化交付
 
 [FramePeek CI](../.github/workflows/ci.yml) 在向 `main` 提交 PR、更新 PR 和推送到 `main` 时运行。同一 PR 的新提交会取消旧运行。工作流进入默认分支后，可从 [Actions](https://github.com/zyzmlwxy/FramePeek/actions) 选择 **FramePeek CI → Run workflow** 和待验证分支。
 
-四个任务并行运行。前端任务检查版本一致性、类型、单测、两种网页构建与离线交互。Linux 检查 Rust 格式、Clippy 和回环协议。Windows 额外运行平台单测并检查 x64 PE，Android 自动初始化工程并校验 APK。只读仓库内容，缓存 pnpm、Cargo 和 Gradle 依赖。每个构建任务只上传该平台的单个文件，下载方式见 [README](../README.md#获取试用版)。验证通过后通过 PR 审查合并，正式发布需单独确认。
+四个任务并行运行。前端任务检查版本一致性、类型、单测、两种网页构建与离线交互。Linux 检查 Rust 格式、Clippy 和回环 HTTP 测试。Windows 额外运行平台单测并检查 x64 PE，Android 自动初始化工程并校验 APK。只读仓库内容，缓存 pnpm、Cargo 和 Gradle 依赖。每个构建任务只上传该平台的单个文件，下载方式见 [README](../README.md#获取试用版)。验证通过后按 PR 流程审查合并，正式发布需单独确认。

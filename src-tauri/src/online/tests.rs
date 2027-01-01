@@ -1,6 +1,5 @@
 use super::*;
 use crate::Active;
-use data_encoding::BASE32;
 use serde_json::json;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -15,6 +14,7 @@ fn only_a_canonical_identifier_can_be_sent() {
         "{API}?url=magnet%3A%3Fxt%3Durn%3Abtih%3A{}",
         "ab".repeat(20)
     );
+    assert_eq!(API, "https://whatslink.info/api/v1/link");
     for raw in ["AB".repeat(20), BASE32.encode(&hash).to_lowercase()] {
         assert_eq!(query_url(&raw).unwrap().as_str(), expected);
     }
@@ -23,6 +23,7 @@ fn only_a_canonical_identifier_can_be_sent() {
         format!("magnet:?xt=urn:btih:{}&dn=test", "ab".repeat(20)),
         format!("1220{}", "ab".repeat(32)),
         "https://example.invalid".into(),
+        BASE32.encode(&[0; 19]),
         "8".repeat(32),
         "z".repeat(40),
     ] {
@@ -34,7 +35,7 @@ fn only_a_canonical_identifier_can_be_sent() {
 async fn test_mode_disables_the_external_service() {
     assert_eq!(
         lookup(&"ab".repeat(20)).await.unwrap_err(),
-        "本地测试模式不访问在线解析服务。"
+        "本地测试模式不访问在线查询服务。"
     );
 }
 
@@ -116,7 +117,11 @@ async fn accept(listener: &TcpListener) -> TcpStream {
         if buf == "\r\n" {
             break;
         }
-        assert!(!buf.to_lowercase().starts_with("referer:"));
+        let key = buf.split_once(':').unwrap().0.to_ascii_lowercase();
+        assert!(!matches!(
+            key.as_str(),
+            "referer" | "cookie" | "authorization"
+        ));
     }
     reader.into_inner()
 }
@@ -138,7 +143,7 @@ async fn exchange(reply: &str) -> Result<Summary> {
 #[tokio::test]
 async fn query_reads_only_json_and_never_follows_redirects_or_retries() {
     let result = exchange(
-        "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"name\":\"ok\",\"file_type\":\"video\"}",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\n\r\n{\"name\":\"ok\",\"file_type\":\"video\"}",
     )
     .await
     .unwrap();
@@ -160,10 +165,10 @@ async fn query_reads_only_json_and_never_follows_redirects_or_retries() {
 
 #[tokio::test]
 async fn size_limit_applies_with_and_without_content_length() {
-    let header = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", LIMIT + 1);
+    let header = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n", LIMIT + 1);
     assert_eq!(exchange(&header).await.unwrap_err(), TOO_LARGE);
     let body = format!(
-        "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\n\r\n{}",
         "a".repeat(LIMIT + 1)
     );
     assert_eq!(exchange(&body).await.unwrap_err(), TOO_LARGE);
@@ -176,7 +181,7 @@ async fn cancellation_stops_an_incomplete_body_and_releases_the_slot() {
     let server = async {
         let mut socket = accept(&listener).await;
         socket
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n{")
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 999\r\n\r\n{")
             .await
             .unwrap();
         active.clear(7);
@@ -191,7 +196,7 @@ async fn cancellation_stops_an_incomplete_body_and_releases_the_slot() {
     })
     .await
     .unwrap();
-    assert_eq!(result.unwrap_err(), "已取消解析");
+    assert_eq!(result.unwrap_err(), "已取消查询");
     assert!(active.0.lock().unwrap().is_none());
 }
 
@@ -201,13 +206,45 @@ async fn a_stalled_reply_hits_the_total_timeout() {
     let server = async {
         let mut socket = accept(&listener).await;
         socket
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{")
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 20\r\n\r\n{")
             .await
             .unwrap();
         tokio::time::sleep(TIMEOUT + Duration::from_secs(4)).await;
     };
     tokio::select! {
-        result = request(url) => assert_eq!(result.unwrap_err(), "在线解析超时，请稍后重试。"),
+        result = request(url) => assert_eq!(result.unwrap_err(), "在线查询超时，请稍后重试。"),
         _ = server => panic!("response timeout exceeded"),
     }
+}
+
+#[tokio::test]
+async fn production_client_blocks_plaintext_before_connecting() {
+    let (_listener, url) = fixture().await;
+    let err = client().build().unwrap().get(url).send().await.unwrap_err();
+    assert!(err.is_builder());
+}
+
+#[tokio::test]
+async fn html_or_an_unlabelled_body_cannot_become_a_summary() {
+    for header in ["", "Content-Type: text/html\r\n"] {
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\n{header}Connection: close\r\n\r\n{{\"name\":\"not a summary\"}}"
+        );
+        assert_eq!(exchange(&reply).await.unwrap_err(), INVALID);
+    }
+}
+
+#[tokio::test]
+async fn replacing_a_query_cancels_only_the_previous_slot() {
+    let active = Active::default();
+    let previous = active.start(3);
+    let mut current = active.start(4);
+    assert!(previous.await.is_err());
+    active.clear(3);
+    assert_eq!(
+        current.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    );
+    active.clear(4);
+    assert!(current.await.is_err());
 }

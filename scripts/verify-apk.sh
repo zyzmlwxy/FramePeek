@@ -4,12 +4,16 @@ apk=${1:?用法：scripts/verify-apk.sh 文件.apk}
 tools="${ANDROID_HOME:?未配置 Android SDK}/build-tools/37.0.0"
 "$tools/apksigner" verify --verbose --print-certs "$apk"
 permissions=$("$tools/aapt2" dump permissions "$apk")
-for name in INTERNET ACCESS_NETWORK_STATE; do
-  grep -Fx "uses-permission: name='android.permission.$name'" <<< "$permissions" || {
-    echo "APK 缺少权限 android.permission.$name" >&2
-    exit 1
-  }
-done
+system_permissions=$(grep -F "uses-permission: name='android.permission." <<< "$permissions" || true)
+[[ "$system_permissions" == "uses-permission: name='android.permission.INTERNET'" ]] || {
+  echo "预期 Android 系统权限仅含 INTERNET" >&2
+  exit 1
+}
+manifest=$("$tools/aapt2" dump xmltree --file AndroidManifest.xml "$apk")
+grep -Eq 'android:usesCleartextTraffic\([^)]*\)=false$' <<< "$manifest" || {
+  echo "APK 未禁用明文网络流量" >&2
+  exit 1
+}
 # Check CRCs, required entries, ABI directories and actual ELF headers.
 node --input-type=module - "$apk" <<'JS'
 import assert from 'node:assert/strict'

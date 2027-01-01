@@ -122,7 +122,7 @@ jobs:
           workspaces: src-tauri
           env-vars: NDK_HOME
       - run: pnpm tauri android init --ci --skip-targets-install
-      - run: pnpm tauri android build --ci --debug --apk --target aarch64 -- --locked
+      - run: bash scripts/build-android.sh
       - name: 校验唯一的调试 APK
         run: |
           mapfile -t apks < <(find src-tauri/gen/android/app/build/outputs/apk -name '*-debug.apk' -type f)
