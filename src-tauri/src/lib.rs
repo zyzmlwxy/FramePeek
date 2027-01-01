@@ -1,4 +1,7 @@
+#[cfg(any(target_os = "android", test))]
+mod android_direct;
 mod bencode;
+mod diagnostics;
 #[cfg(windows)]
 mod direct;
 mod discovery;
@@ -33,23 +36,24 @@ impl Active {
 }
 
 #[tauri::command]
-fn supports_peer_direct() -> bool {
-    cfg!(windows)
+fn supports_peer_fallback() -> bool {
+    cfg!(any(windows, target_os = "android")) && !cfg!(feature = "local-fixtures")
 }
 
 #[tauri::command]
 async fn resolve_magnet(
     link: String,
     id: u32,
-    direct_peers: Option<bool>,
+    fallback_peers: Option<bool>,
     progress: Channel<magnet::Progress>,
     active: tauri::State<'_, Active>,
-) -> Result<Response, String> {
+) -> Result<Response, diagnostics::Failure> {
+    let fallback = fallback_peers.unwrap_or(false) && supports_peer_fallback();
     let cancelled = active.start(id);
     let result = tokio::select! {
         biased;
         _ = cancelled => Err("已取消解析".into()),
-        result = magnet::resolve(&link, direct_peers.unwrap_or(false), |p| { let _ = progress.send(p); }) => result,
+        result = magnet::resolve(&link, fallback, |p| { let _ = progress.send(p); }) => result,
     };
     active.clear(id);
     result.map(Response::new)
@@ -67,7 +71,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             resolve_magnet,
             cancel_magnet,
-            supports_peer_direct
+            supports_peer_fallback
         ])
         .run(tauri::generate_context!())
         .expect("failed to run FramePeek");

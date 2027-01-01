@@ -32,9 +32,10 @@ import {
 import { bytes, inspectMagnet, kind, rows, sample, type Collection, type Entry } from './media'
 import {
   cancelMagnet,
+  lookupFailure,
   native,
   resolveMagnet,
-  supportsPeerDirect,
+  supportsPeerFallback,
   type Lookup,
 } from './magnet'
 import DirectorySummary from './DirectorySummary.vue'
@@ -50,8 +51,13 @@ const featured = ref(true)
 const current = ref<Entry | null>(sample.files[0])
 const magnet = ref<ReturnType<typeof inspectMagnet> | null>(null)
 const lookup = ref<Lookup | null>(null)
-const peerSupported = ref(false)
-const peerDirect = ref(false)
+const fallbackSupported = ref(false)
+const fallbackPeers = ref(false)
+const fallbackSaveFailed = ref(false)
+const fallbackEnabled = computed(() => fallbackSupported.value && fallbackPeers.value)
+const showFallback = computed(() =>
+  lookup.value?.status === 'resolving' ? lookup.value.fallback : fallbackEnabled.value,
+)
 const resolving = computed(() => lookup.value?.status === 'resolving')
 const usingDirect = computed(() => lookup.value?.status === 'resolving' && lookup.value.direct)
 // The submitted link stays in memory only, for retrying the same request.
@@ -98,20 +104,17 @@ onMounted(async () => {
     light.value = localStorage.getItem('theme') === 'light'
     const saved = Number(localStorage.getItem('radius'))
     if ([2, 5, 15].includes(saved)) seconds.value = saved
+    if (native) fallbackPeers.value = localStorage.getItem('fallbackPeers') === 'true'
   } catch {
     /* Local storage is optional in file viewers. */
   }
   ready.value = true
-  peerSupported.value = await supportsPeerDirect()
+  fallbackSupported.value = await supportsPeerFallback()
 })
 onBeforeUnmount(() => {
   invalidate()
   pendingLink.value = ''
 })
-// Editing a populated field must not carry consent to a replacement link.
-watch(link, (_, previous) => {
-  if (previous.trim()) peerDirect.value = false
-}, { flush: 'sync' })
 watch([light, seconds], () => {
   try {
     localStorage.setItem('theme', light.value ? 'light' : 'dark')
@@ -150,17 +153,19 @@ function resetView() {
   magnet.value = null
   lookup.value = null
   pendingLink.value = ''
-  peerDirect.value = false
 }
 function clearLink() {
   link.value = ''
   error.value = ''
-  peerDirect.value = false
 }
-function takeDirectChoice() {
-  const direct = peerSupported.value && peerDirect.value
-  peerDirect.value = false
-  return direct
+function savePeerFallback() {
+  try {
+    if (fallbackPeers.value) localStorage.setItem('fallbackPeers', 'true')
+    else localStorage.removeItem('fallbackPeers')
+    fallbackSaveFailed.value = false
+  } catch {
+    fallbackSaveFailed.value = true
+  }
 }
 function clearFilter() {
   search.value = ''
@@ -204,7 +209,6 @@ function applyCollection(collection: Collection, magnetSource: boolean) {
   magnet.value = null
   lookup.value = null
   pendingLink.value = ''
-  peerDirect.value = false
   fromMagnet.value = magnetSource
   demo.value = false
   data.value = collection
@@ -214,10 +218,11 @@ function applyCollection(collection: Collection, magnetSource: boolean) {
 async function startLookup(
   raw: string,
   metadata: { name: string; hash: string },
-  direct: boolean,
 ) {
   if (!native) return
   const id = invalidate()
+  // Settings changed during a lookup apply to the next submission or retry.
+  const fallback = fallbackEnabled.value
   pendingLink.value = raw
   error.value = ''
   lookup.value = {
@@ -225,7 +230,8 @@ async function startLookup(
     name: metadata.name,
     hash: metadata.hash,
     id,
-    direct,
+    fallback,
+    direct: false,
     phase: 'discovering',
     peers: 0,
     received: 0,
@@ -239,22 +245,17 @@ async function startLookup(
         const state = lookup.value
         if (id === epoch && state?.status === 'resolving') Object.assign(state, progress)
       },
-      direct,
+      fallback,
     )
     if (id === epoch) applyCollection(collection, true)
   } catch (e) {
     if (id !== epoch) return
-    lookup.value = {
-      ...metadata,
-      status: 'failed',
-      message: e instanceof Error && e.message ? e.message : '解析失败，请稍后重试',
-    }
+    lookup.value = { ...metadata, status: 'failed', ...lookupFailure(e) }
   }
 }
 function cancelLookup() {
   const state = lookup.value
   if (!state || state.status !== 'resolving') return
-  peerDirect.value = false
   invalidate()
   lookup.value = { status: 'cancelled', name: state.name, hash: state.hash }
 }
@@ -262,11 +263,9 @@ function retryLookup() {
   const state = lookup.value
   const raw = pendingLink.value
   if (!state || state.status === 'resolving' || !raw) return
-  const direct = takeDirectChoice()
-  startLookup(raw, { name: state.name, hash: state.hash }, direct)
+  startLookup(raw, { name: state.name, hash: state.hash })
 }
 function parseLink() {
-  const direct = takeDirectChoice()
   let metadata: ReturnType<typeof inspectMagnet>
   try {
     metadata = inspectMagnet(link.value)
@@ -284,11 +283,10 @@ function parseLink() {
     magnet.value = metadata
     return
   }
-  startLookup(raw, metadata, direct)
+  startLookup(raw, metadata)
 }
 async function openFile(file?: File) {
   if (!file) return
-  peerDirect.value = false
   if (!file.name.toLowerCase().endsWith('.torrent')) {
     error.value = '请选择 .torrent 格式的种子文件'
     return
@@ -355,7 +353,7 @@ function drop(e: DragEvent) {
           <button class="icon" title="使用说明" aria-label="使用说明" @click="openModal('help')">
             <CircleHelp />
           </button>
-          <button class="icon" title="预览设置" aria-label="预览设置" @click="openModal('settings')">
+          <button class="icon" title="设置" aria-label="设置" @click="openModal('settings')">
             <Settings />
           </button>
         </div>
@@ -404,21 +402,15 @@ function drop(e: DragEvent) {
           @change="onFile"
         />
       </form>
-      <div v-if="native" class="source-meta">
-        <p class="source-note">
-          <Info :size="14" />
-          <span>仅获取目录。节点和 Tracker 可见你的 IP 和资源标识。</span>
-        </p>
-        <label
-          v-if="peerSupported"
-          class="peer-direct"
-          :class="{ on: peerDirect || usingDirect, busy: resolving }"
-        >
-          <input v-model="peerDirect" type="checkbox" :disabled="resolving" />
-          <span class="peer-direct-title">{{ usingDirect ? '本次直连中' : '仅本次直连' }}</span>
-          <span class="peer-direct-hint">直连时 BT 节点可见宽带 IP。DHT 和 Tracker 仍走系统路由。</span>
-        </label>
-      </div>
+      <p v-if="native" class="source-note">
+        <Info :size="14" />
+        <span>
+          仅获取目录。节点和 Tracker 可见你的 IP 和资源标识。
+          <span v-if="showFallback" class="fallback-hint">
+            {{ resolving ? '本次允许失败后尝试直连' : '已启用「失败后尝试直连」' }}，可能暴露真实出口 IP 并消耗移动流量。
+          </span>
+        </span>
+      </p>
       <div v-if="error" class="error" role="alert">
         {{ error }}<button class="icon push" aria-label="关闭提示" @click="error = ''"><X /></button>
       </div>
@@ -548,12 +540,12 @@ function drop(e: DragEvent) {
       </main>
       <footer :class="{ direct: usingDirect }">
         <ShieldCheck :size="15" />{{ status.lead }}<span class="dot"></span>{{ status.detail
-        }}<span class="push version">FramePeek 0.2.0</span>
+        }}<span class="push version">FramePeek 0.2.5</span>
       </footer>
       <dialog ref="menu" aria-label="选项" @click.self="menu?.close()">
         <div class="dialog-inner">
           <header class="bar">
-            <h2>{{ modal === 'settings' ? '预览设置' : '使用说明' }}</h2>
+            <h2>{{ modal === 'settings' ? '设置' : '使用说明' }}</h2>
             <button class="icon push" aria-label="关闭" @click="menu?.close()"><X /></button>
           </header>
           <div v-if="modal === 'settings'" class="dialog-content">
@@ -568,6 +560,24 @@ function drop(e: DragEvent) {
             >
               前后各 {{ n }} 秒 <Check class="push" v-if="seconds === n" :size="18" />
             </button>
+            <div v-if="fallbackSupported" class="network-settings">
+              <h3>BT 节点连接</h3>
+              <label class="choice fallback-choice" :class="{ picked: fallbackPeers }">
+                <input
+                  v-model="fallbackPeers"
+                  type="checkbox"
+                  aria-describedby="fallback-info fallback-privacy"
+                  @change="savePeerFallback"
+                />
+                失败后尝试直连
+              </label>
+              <p id="fallback-info">
+                先走系统路由（含 VPN/TUN）。找到节点却无法获取有效目录时，仅对已尝试过的 BT 节点直连重试一轮。DNS、DHT 和 Tracker 仍走系统路由。
+              </p>
+              <p id="fallback-privacy">直连可能暴露真实出口 IP 并消耗移动流量。</p>
+              <p v-if="fallbackSaveFailed" role="alert">设置未能保存，重启后请重新检查。</p>
+              <p v-else>设置会保留，从下次解析或重试起生效。</p>
+            </div>
             <button class="primary" @click="menu?.close()">完成</button>
           </div>
           <div v-else class="dialog-content help">
@@ -580,14 +590,22 @@ function drop(e: DragEvent) {
               Windows 或 Android 客户端。
             </p>
             <p>直接打开本地 .torrent 文件可离线浏览目录，支持 v1、混合种子和基本的 v2 文件树。元数据上限为 8 MiB。</p>
+            <template v-if="fallbackSupported">
+              <h3>BT 节点连接</h3>
+              <p>
+                在设置中开启「失败后尝试直连」后，每次解析或重试都会先走系统路由（含 VPN/TUN），找到节点却无法获取有效目录时才尝试直连。
+              </p>
+              <p>Android 未检测到活动 VPN 或找不到可用的底层网络时，会跳过直连。</p>
+              <p>直连可能暴露真实出口 IP 并消耗移动流量。DNS、DHT 和 Tracker 仍走系统路由。</p>
+            </template>
             <h3>体验示例</h3>
             <p>选择示例视频，点击时间轴或拖动后松开，查看对应时刻的插画。选择照片可直接查看示例图。</p>
             <h3>隐私</h3>
             <p v-if="native">
-              解析时会直连 DHT、Tracker 和节点，对方可见你的 IP 和资源标识。应用不请求媒体分片，不做种。取消或失败时，链接仅在内存中保留以供重试。
+              解析时会联系 DHT、Tracker 和节点，对方可见你的 IP 和资源标识。应用不请求媒体分片，不做种。取消或失败时，链接仅在内存中保留以供重试，诊断结果不写入历史。
             </p>
             <p v-else>网页版不连接 BT 网络。</p>
-            <p>应用只在本机保存主题和模拟取帧范围。</p>
+            <p>应用只在本机保存主题、模拟取帧范围<span v-if="fallbackSupported">和失败后直连设置</span>。</p>
             <details>
               <summary>第三方组件许可</summary>
               <pre>{{ notices }}</pre>

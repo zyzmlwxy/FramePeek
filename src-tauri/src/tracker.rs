@@ -89,7 +89,7 @@ pub(crate) async fn announce(
     let peer_port = u16::from_be_bytes([peer_id[18], peer_id[19]]) | 0xc000;
     let found = tokio::select! {
         biased;
-        _ = peers.closed() => return Ok(()),
+        _ = peers.closed() => bail!("Tracker lookup cancelled"),
         result = async {
             if url.scheme() == "udp" {
                 udp(&url, addr, hash, peer_id, peer_port).await
