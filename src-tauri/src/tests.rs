@@ -23,7 +23,7 @@ async fn reply(s: &mut TcpStream, id: u8, msg: &[u8]) {
     s.write_all(msg).await.unwrap();
 }
 
-async fn serve(listener: TcpListener, hash: [u8; 20], info: Vec<u8>, advertised: usize) {
+async fn handshake(listener: &TcpListener, hash: [u8; 20], advertised: usize) -> TcpStream {
     let (mut s, _) = listener.accept().await.unwrap();
     let mut hello = [0; 68];
     s.read_exact(&mut hello).await.unwrap();
@@ -37,11 +37,20 @@ async fn serve(listener: TcpListener, hash: [u8; 20], info: Vec<u8>, advertised:
     s.write_all(&[0, 0, 0, 2, 5, 0]).await.unwrap();
     let ext = format!("d1:md11:ut_metadatai42ee13:metadata_sizei{advertised}ee");
     reply(&mut s, 0, ext.as_bytes()).await;
+    s
+}
+
+async fn expect_metadata_requests(s: &mut TcpStream) {
+    for i in 0..2 {
+        let expected = format!("\x14\x2ad8:msg_typei0e5:piecei{i}ee");
+        assert_eq!(frame(s).await, expected.as_bytes());
+    }
+}
+
+async fn serve(listener: &TcpListener, hash: [u8; 20], info: &[u8], advertised: usize) {
+    let mut s = handshake(listener, hash, advertised).await;
     if advertised == info.len() {
-        for i in 0..2 {
-            let expected = format!("\x14\x2ad8:msg_typei0e5:piecei{i}ee");
-            assert_eq!(frame(&mut s).await, expected.as_bytes());
-        }
+        expect_metadata_requests(&mut s).await;
         for i in [1, 0] {
             let mut msg =
                 format!("d8:msg_typei1e5:piecei{i}e10:total_sizei{advertised}ee").into_bytes();
@@ -54,7 +63,7 @@ async fn serve(listener: TcpListener, hash: [u8; 20], info: Vec<u8>, advertised:
     assert_eq!(s.read(&mut extra).await.unwrap(), 0);
 }
 
-async fn exchange(corrupt: bool, oversize: bool) {
+async fn fixture() -> (TcpListener, String, [u8; 20], Vec<u8>) {
     let mut info = b"d6:lengthi20000000e4:name5:a.mp412:piece lengthi16384e6:pieces24420:".to_vec();
     info.extend_from_slice(&[0; 24420]);
     info.push(b'e');
@@ -65,6 +74,11 @@ async fn exchange(corrupt: bool, oversize: bool) {
         data_encoding::HEXLOWER.encode(&hash),
         listener.local_addr().unwrap()
     );
+    (listener, link, hash, info)
+}
+
+async fn exchange(corrupt: bool, oversize: bool) {
+    let (listener, link, hash, mut info) = fixture().await;
     let advertised = if oversize {
         8 * 1024 * 1024 + 1
     } else {
@@ -75,7 +89,7 @@ async fn exchange(corrupt: bool, oversize: bool) {
     }
     let events = Mutex::new(Vec::new());
     let ((), result) = tokio::join!(
-        serve(listener, hash, info.clone(), advertised),
+        serve(&listener, hash, &info, advertised),
         magnet::resolve(&link, false, |p| events.lock().unwrap().push(p))
     );
     if corrupt || oversize {
@@ -101,6 +115,39 @@ async fn rejects_wrong_hash_and_oversize_metadata() {
     timeout(Duration::from_secs(4), exchange(false, true))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_pending_metadata_requests_allows_retry_on_the_same_link() {
+    let (listener, link, hash, info) = fixture().await;
+    let active = Active::default();
+    let cancelled = active.start(1);
+    let client = async {
+        tokio::select! {
+            _ = cancelled => {},
+            _ = magnet::resolve(&link, false, |_| {}) => panic!("expected cancellation"),
+        }
+        let retry = active.start(2);
+        active.clear(1); // Delayed cleanup of the first command.
+        tokio::select! {
+            _ = retry => panic!("stale cancellation reached the retry"),
+            result = magnet::resolve(&link, false, |_| {}) => assert_eq!(result.unwrap(), info),
+        }
+        active.clear(2);
+    };
+    let remote = async {
+        let mut first = handshake(&listener, hash, info.len()).await;
+        // Cancel only once the downloader is waiting for metadata blocks.
+        expect_metadata_requests(&mut first).await;
+        active.clear(1);
+        assert_eq!(first.read(&mut [0; 1]).await.unwrap(), 0);
+        serve(&listener, hash, &info, info.len()).await;
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(client, remote);
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
