@@ -377,22 +377,29 @@ mod tests {
         let result = search([1; 20], &tx, &[&seed], Duration::from_millis(40), |_| {}).await;
         assert_eq!((result.round, result.routers, result.replies), (2, 0, 0));
         assert!(!result.found);
+        // A local socket failure must not pass as two unanswered queries.
+        for _ in 0..2 {
+            timeout(RPC_TIMEOUT, request(&router, b"find_node"))
+                .await
+                .expect("missing loopback bootstrap query");
+        }
+    }
+
+    async fn request(socket: &UdpSocket, method: &[u8]) -> (SocketAddr, Tx) {
+        let mut buf = [0; 128];
+        let (n, client) = socket.recv_from(&mut buf).await.unwrap();
+        let msg = parse(&buf[..n]).unwrap();
+        assert_eq!(msg.get(b"q").unwrap().bytes().unwrap(), method);
+        (
+            client,
+            msg.get(b"t").unwrap().bytes().unwrap().try_into().unwrap(),
+        )
     }
 
     // These platforms route the entire loopback block without adding aliases.
     #[cfg(any(windows, target_os = "linux", target_os = "android"))]
     #[tokio::test]
     async fn loopback_bootstrap_and_get_peers() {
-        async fn request(socket: &UdpSocket, method: &[u8]) -> (SocketAddr, Tx) {
-            let mut buf = [0; 128];
-            let (n, client) = socket.recv_from(&mut buf).await.unwrap();
-            let msg = parse(&buf[..n]).unwrap();
-            assert_eq!(msg.get(b"q").unwrap().bytes().unwrap(), method);
-            (
-                client,
-                msg.get(b"t").unwrap().bytes().unwrap().try_into().unwrap(),
-            )
-        }
         let router = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let node = UdpSocket::bind("127.0.0.2:0").await.unwrap();
         let seed = router.local_addr().unwrap().to_string();
