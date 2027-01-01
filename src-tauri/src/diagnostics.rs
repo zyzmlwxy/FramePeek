@@ -28,6 +28,8 @@ pub(crate) struct Diagnostics {
     pub trackers: usize,
     pub tracker_replies: usize,
     pub peers: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reconnect_blocks: Option<usize>,
     pub system: Counts,
     pub direct: Counts,
 }

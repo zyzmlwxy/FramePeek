@@ -2,7 +2,7 @@
 //! piece request, upload or disk storage path in this protocol client.
 use crate::bencode::{self, Value};
 use sha1::{Digest, Sha1};
-use std::{io, net::SocketAddrV4, time::Duration};
+use std::{io, net::SocketAddrV4, sync::OnceLock, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -74,43 +74,54 @@ pub(crate) async fn fetch(
     hash: [u8; 20],
     peer_id: [u8; 20],
     slots: &Semaphore,
-    progress: impl FnMut(usize, usize),
+    reconnect: &OnceLock<usize>,
+    mut progress: impl FnMut(usize, usize),
 ) -> Result<Vec<u8>> {
-    let deadline = Instant::now() + Duration::from_secs(9);
-    let socket = timeout_at(deadline, route.connect(addr))
-        .await
-        .map_err(|_| Failure::ConnectTimeout)?
-        .map_err(
-            |err| match err.downcast_ref::<io::Error>().map(io::Error::kind) {
-                Some(io::ErrorKind::ConnectionRefused) => Failure::ConnectRefused,
-                Some(io::ErrorKind::TimedOut) => Failure::ConnectTimeout,
-                _ => Failure::ConnectFailed,
-            },
-        )?;
-    socket
-        .set_nodelay(true)
-        .map_err(|_| Failure::ConnectFailed)?;
-    let mut peer = Peer {
-        socket,
-        remote_id: 0,
-        size: None,
-        updates_left: 2,
-        wire_budget: MAX_OVERHEAD + BLOCK,
-        retry: Retry::Available,
-    };
-    timeout_at(deadline, peer.handshake(&hash, &peer_id))
-        .await
-        .map_err(|_| Failure::HandshakeTimeout)??;
+    let mut peer = Peer::open(route, addr, hash, peer_id, None).await?;
     // Even a single size probe counts as an active metadata transfer.
     let _permit = slots
         .acquire()
         .await
         .map_err(|_| Failure::ReceiveInterrupted)?;
-    let data = peer.download(progress).await?;
-    if Sha1::digest(&data)[..] != hash {
+    let mut transfer = Transfer::new(peer.size.unwrap_or(0));
+    let result = peer.download(&mut transfer, PIPELINE, &mut progress).await;
+    if let Err(reason) = result {
+        // Only an interrupted, negotiated transfer is eligible. There is a
+        // single reconnect budget across both routes and all candidates.
+        if reason != Failure::ReceiveInterrupted || reconnect.get().is_some() {
+            return Err(reason);
+        }
+        let size = peer.size;
+        drop(peer);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        reconnect.set(transfer.completed).map_err(|_| reason)?;
+        let mut resumed = Peer::open(route, addr, hash, peer_id, size).await?;
+        resumed.download(&mut transfer, 1, &mut progress).await?;
+    }
+    if Sha1::digest(&transfer.data)[..] != hash {
         return Err(Failure::HashMismatch);
     }
-    Ok(data)
+    Ok(transfer.data)
+}
+
+// Only fully validated blocks survive a reconnect. The partially read frame,
+// negotiated extension ID and pending requests belong to the old socket.
+struct Transfer {
+    data: Vec<u8>,
+    seen: Vec<bool>,
+    received: usize,
+    completed: usize,
+}
+
+impl Transfer {
+    fn new(size: usize) -> Self {
+        Self {
+            data: vec![0; size],
+            seen: vec![false; size.div_ceil(BLOCK).max(1)],
+            received: 0,
+            completed: 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -130,6 +141,41 @@ struct Peer {
 }
 
 impl Peer {
+    async fn open(
+        route: crate::net::PeerRoute,
+        addr: SocketAddrV4,
+        hash: [u8; 20],
+        peer_id: [u8; 20],
+        expected_size: Option<usize>,
+    ) -> Result<Self> {
+        let deadline = Instant::now() + Duration::from_secs(9);
+        let socket = timeout_at(deadline, route.connect(addr))
+            .await
+            .map_err(|_| Failure::ConnectTimeout)?
+            .map_err(
+                |err| match err.downcast_ref::<io::Error>().map(io::Error::kind) {
+                    Some(io::ErrorKind::ConnectionRefused) => Failure::ConnectRefused,
+                    Some(io::ErrorKind::TimedOut) => Failure::ConnectTimeout,
+                    _ => Failure::ConnectFailed,
+                },
+            )?;
+        socket
+            .set_nodelay(true)
+            .map_err(|_| Failure::ConnectFailed)?;
+        let mut peer = Peer {
+            socket,
+            remote_id: 0,
+            size: expected_size,
+            updates_left: 2,
+            wire_budget: MAX_OVERHEAD + BLOCK,
+            retry: Retry::Available,
+        };
+        timeout_at(deadline, peer.handshake(&hash, &peer_id))
+            .await
+            .map_err(|_| Failure::HandshakeTimeout)??;
+        Ok(peer)
+    }
+
     async fn handshake(&mut self, hash: &[u8; 20], peer_id: &[u8; 20]) -> Result<()> {
         let mut greeting = [0u8; 68];
         greeting[..20].copy_from_slice(PROTOCOL);
@@ -269,19 +315,33 @@ impl Peer {
         Err(invalid)
     }
 
-    async fn download(&mut self, mut progress: impl FnMut(usize, usize)) -> Result<Vec<u8>> {
-        // If the extension was negotiated without metadata_size, request only
-        // block zero until a valid BEP 9 data reply supplies total_size.
-        let mut data = vec![0; self.size.unwrap_or(0)];
-        let mut seen = vec![false; data.len().div_ceil(BLOCK).max(1)];
-        let (mut received, mut completed, mut next) = (0, 0, 0);
-        // A zero total means the peer has negotiated the extension, but
-        // hasn't told us the size yet.
-        progress(0, data.len());
+    async fn download(
+        &mut self,
+        transfer: &mut Transfer,
+        window: usize,
+        progress: &mut impl FnMut(usize, usize),
+    ) -> Result<()> {
+        // If we still have no size, the one-entry bitmap allows only block 0.
+        if transfer.data.is_empty() {
+            if let Some(size) = self.size {
+                *transfer = Transfer::new(size);
+            }
+        }
+        let Transfer {
+            data,
+            seen,
+            received,
+            completed,
+        } = transfer;
+        let (mut next, mut outstanding) = (0, 0);
+        progress(*received, data.len());
         let mut last_progress = Instant::now();
-        while completed < seen.len() {
-            while next < seen.len().min(completed + PIPELINE) {
-                self.request(next).await?;
+        while *completed < seen.len() {
+            while next < seen.len() && outstanding < window {
+                if !seen[next] {
+                    self.request(next).await?;
+                    outstanding += 1;
+                }
                 next += 1;
             }
             // A peer gets one extra request, for the oldest outstanding
@@ -298,7 +358,7 @@ impl Peer {
             let deadline = retry.map_or(last_progress, |(at, _)| at) + BLOCK_WAIT;
             let packet = timeout_at(deadline, self.read_extended(OUR_METADATA_ID, retry))
                 .await
-                .map_err(|_| match (completed, self.size) {
+                .map_err(|_| match (*completed, self.size) {
                     (0, None) => Failure::ProbeTimeout,
                     (0, Some(_)) => Failure::FirstBlockTimeout,
                     _ => Failure::TransferStalled,
@@ -341,12 +401,13 @@ impl Peer {
             data[start..end].copy_from_slice(block);
             self.wire_budget += block.len();
             seen[index] = true;
-            received += block.len();
-            completed += 1;
+            *received += block.len();
+            *completed += 1;
+            outstanding -= 1;
             last_progress = Instant::now();
-            progress(received, size);
+            progress(*received, size);
         }
-        Ok(data)
+        Ok(())
     }
 }
 

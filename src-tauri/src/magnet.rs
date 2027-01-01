@@ -10,7 +10,12 @@ use futures_util::{
     StreamExt,
 };
 use serde::Serialize;
-use std::{collections::HashSet, net::SocketAddrV4, sync::Mutex, time::Duration};
+use std::{
+    collections::HashSet,
+    net::SocketAddrV4,
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
 use tokio::{
     sync::{mpsc, Semaphore},
     time::{sleep_until, timeout, timeout_at, Instant},
@@ -27,7 +32,7 @@ const FALLBACK_LIMIT: Duration = Duration::from_secs(15);
 
 fn new_peer_id() -> [u8; 20] {
     let mut id: [u8; 20] = rand::random();
-    id[..8].copy_from_slice(b"-FP0203-");
+    id[..8].copy_from_slice(b"-FP0204-");
     id
 }
 
@@ -204,6 +209,7 @@ pub(crate) async fn resolve_with(
     let mut seen = HashSet::new();
     let mut candidates = Vec::new();
     let slots = Semaphore::new(TRANSFERS);
+    let reconnect = OnceLock::new();
     let status = Mutex::new(Progress {
         phase: "discovering",
         direct: false,
@@ -303,7 +309,7 @@ pub(crate) async fn resolve_with(
                         p.phase = "connecting";
                         notify(*p);
                     }
-                    pending.push(peer::fetch(PeerRoute::System, addr, hash, peer_id, &slots, report));
+                    pending.push(peer::fetch(PeerRoute::System, addr, hash, peer_id, &slots, &reconnect, report));
                 }
                 Some(result) = pending.next(), if !pending.is_empty() => {
                     match result {
@@ -330,6 +336,7 @@ pub(crate) async fn resolve_with(
     diagnosis.dht_round = last.dht_round;
     diagnosis.dht_replies = last.dht_replies;
     diagnosis.peers = seen.len();
+    diagnosis.reconnect_blocks = reconnect.get().copied();
     if Instant::now() >= end {
         return Err(diagnosis.failure("解析已达到 60 秒上限，请重试或改用 .torrent 文件。"));
     }
@@ -360,7 +367,7 @@ pub(crate) async fn resolve_with(
             notify(*p);
         }
         let mut retries = stream::iter(candidates)
-            .map(|addr| peer::fetch(route, addr, hash, peer_id, &slots, report))
+            .map(|addr| peer::fetch(route, addr, hash, peer_id, &slots, &reconnect, report))
             .buffer_unordered(CONNECTIONS);
         let retry_end = end.min(Instant::now() + FALLBACK_LIMIT);
         let mut remaining = seen.len();
@@ -378,6 +385,7 @@ pub(crate) async fn resolve_with(
                 }
             }
         }
+        diagnosis.reconnect_blocks = reconnect.get().copied();
         return Err(diagnosis.failure(format!(
             "发现 {} 个候选分享者，系统路由和直连均未取得校验通过的目录。请稍后重试或改用 .torrent 文件。",
             seen.len()

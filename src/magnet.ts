@@ -25,6 +25,7 @@ type Diagnostics = {
   peers: number
   trackers: number
   trackerReplies: number
+  reconnectBlocks?: number
   system: Record<string, number>
   direct: Record<string, number>
 }
@@ -41,7 +42,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function isCount(value: unknown) {
+function isCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
@@ -57,7 +58,11 @@ export function lookupFailure(error: unknown): LookupFailure {
   if (typeof error === 'string' && error) return { message: error }
   if (isRecord(error) && typeof error.message === 'string' && error.message) {
     const { message, diagnostics } = error
-    return isDiagnostics(diagnostics) ? { message, diagnostics } : { message }
+    if (!isRecord(diagnostics)) return { message }
+    const { reconnectBlocks, ...counts } = diagnostics
+    if (!isDiagnostics(counts)) return { message }
+    if (isCount(reconnectBlocks)) counts.reconnectBlocks = reconnectBlocks
+    return { message, diagnostics: counts }
   }
   return { message: '无法获取元数据，请稍后重试' }
 }

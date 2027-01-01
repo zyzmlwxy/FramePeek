@@ -200,6 +200,7 @@ for (const mobile of [false, true]) {
       message: '未能获取有效目录',
       diagnostics: {
         dhtRound: 2, dhtReplies: 17, peers: 4, trackers: 3, trackerReplies: 1,
+        reconnectBlocks: 2,
         system: { 连接被拒绝: 3, 握手超时: 1 },
         direct: { '已收到部分元数据，后续块超时': 2, '大小未知，等待首块超时': 2 },
       },
@@ -208,6 +209,7 @@ for (const mobile of [false, true]) {
     assert.deepEqual(await report.locator('dd').allInnerTexts(), ['2 轮', '17 次', '1 / 3', '4 个'])
     assert.match(await report.getByLabel('系统路由').innerText(), /连接被拒绝 3 次\s+握手超时 1 次/)
     assert.match(await report.getByLabel('直连重试').innerText(), /已收到部分元数据，后续块超时 2 次\s+大小未知，等待首块超时 2 次/)
+    await report.getByText('已沿原路由尝试重连，保留了 2 个完整元数据块。').waitFor()
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
     assert.deepEqual(await storage(), saved)
 
@@ -217,6 +219,24 @@ for (const mobile of [false, true]) {
     await page.getByRole('heading', { name: '已取消解析' }).waitFor()
     assert.equal(await report.count(), 0)
     await retry.click()
+    for (const blocks of [0, -1, '2']) {
+      await page.evaluate((reconnectBlocks) => window.lookup.reject({
+        message: '未能获取有效目录',
+        diagnostics: {
+          dhtRound: 2, dhtReplies: 8, peers: 1, trackers: 0, trackerReplies: 0,
+          system: { 接收元数据中断: 1 }, direct: {}, reconnectBlocks,
+        },
+      }), blocks)
+      await report.waitFor()
+      assert.match(await report.getByLabel('系统路由').innerText(), /接收元数据中断 1 次/)
+      if (blocks === 0) {
+        await report.getByText('断开前未收到完整元数据块，已沿原路由尝试重连。').waitFor()
+      } else {
+        assert.doesNotMatch(await report.innerText(), /重连/)
+      }
+      await retry.click()
+      assert.equal(await report.count(), 0)
+    }
     await page.evaluate(() => window.lookup.reject({
       message: '未找到分享者',
       diagnostics: {
@@ -225,6 +245,7 @@ for (const mobile of [false, true]) {
     }))
     await report.waitFor()
     assert.equal(await report.locator('li').count(), 0)
+    assert.doesNotMatch(await report.innerText(), /重连/)
     await retry.click()
     await page.evaluate(() => window.lookup.reject('旧版错误消息'))
     await page.getByRole('alert').filter({ hasText: '旧版错误消息' }).waitFor()

@@ -187,6 +187,11 @@ const symbol = computed(() =>
             </li>
           </ul>
         </div>
+        <p v-if="diagnostics.reconnectBlocks !== undefined" class="failure-group metric-note">
+          {{ diagnostics.reconnectBlocks
+            ? `已沿原路由尝试重连，保留了 ${diagnostics.reconnectBlocks} 个完整元数据块。`
+            : '断开前未收到完整元数据块，已沿原路由尝试重连。' }}
+        </p>
       </section>
       <p class="metric-note">
         <Info :size="14" />

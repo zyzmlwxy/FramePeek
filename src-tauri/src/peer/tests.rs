@@ -23,12 +23,14 @@ async fn exchange(info: &[u8], reply: impl AsyncFnOnce(&mut TcpStream)) -> Resul
         assert_eq!(socket.read(&mut [0; 1]).await.unwrap(), 0);
     };
     let slots = Semaphore::new(1);
+    let reconnect = OnceLock::new();
     let client = fetch(
         PeerRoute::System,
         addr,
         Sha1::digest(info).into(),
         [1; 20],
         &slots,
+        &reconnect,
         |_, _| {},
     );
     let ((), result) = timeout(Duration::from_secs(16), async {

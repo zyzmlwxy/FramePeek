@@ -257,3 +257,170 @@ async fn direct_retries_only_the_missing_metadata_block_on_the_same_socket() {
     .unwrap();
     assert_eq!(result.unwrap(), info);
 }
+
+// Capture the client's peer ID and negotiate a different extension ID on
+// reconnect. A new socket must not reuse the old socket's extension mapping.
+async fn metadata_socket(
+    listener: &TcpListener,
+    hash: [u8; 20],
+    size: usize,
+    extension: u8,
+) -> (TcpStream, [u8; 20]) {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let mut hello = [0; 68];
+    socket.read_exact(&mut hello).await.unwrap();
+    assert_eq!(&hello[28..48], &hash);
+    let peer_id = hello[48..].try_into().unwrap();
+    hello[48..].fill(0x22);
+    socket.write_all(&hello).await.unwrap();
+    assert_eq!(
+        frame(&mut socket).await,
+        b"\x14\x00d1:md11:ut_metadatai1eee"
+    );
+    let ext = format!("d1:md11:ut_metadatai{extension}ee13:metadata_sizei{size}ee");
+    reply(&mut socket, 0, ext.as_bytes()).await;
+    (socket, peer_id)
+}
+
+async fn reconnect(
+    listener: &TcpListener,
+    hash: [u8; 20],
+    info: &[u8],
+    send_last: bool,
+    new_size: usize,
+) -> TcpStream {
+    let (mut first, peer_id) = metadata_socket(listener, hash, info.len(), 42).await;
+    expect_metadata_requests(&mut first).await;
+    if send_last {
+        let mut msg =
+            format!("d8:msg_typei1e5:piecei1e10:total_sizei{}ee", info.len()).into_bytes();
+        msg.extend_from_slice(&info[16384..]);
+        reply(&mut first, 1, &msg).await;
+    }
+    let lost = std::time::Instant::now();
+    drop(first);
+    let (second, same_id) = metadata_socket(listener, hash, new_size, 43).await;
+    assert_eq!(same_id, peer_id);
+    assert!(lost.elapsed() >= Duration::from_millis(400));
+    second
+}
+
+#[tokio::test]
+async fn interrupted_transfer_resumes_only_the_gap_before_fallback() {
+    let (listener, link, hash, info) = fixture().await;
+    let client = magnet::resolve_with(&link, true, |p| assert!(!p.direct), never_direct, &[]);
+    let remote = async {
+        let mut s = reconnect(&listener, hash, &info, true, info.len()).await;
+        assert_eq!(frame(&mut s).await, b"\x14\x2bd8:msg_typei0e5:piecei0ee");
+        let mut msg =
+            format!("d8:msg_typei1e5:piecei0e10:total_sizei{}ee", info.len()).into_bytes();
+        msg.extend_from_slice(&info[..16384]);
+        reply(&mut s, 1, &msg).await;
+        assert_eq!(s.read(&mut [0; 1]).await.unwrap(), 0);
+    };
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(client, remote)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap(), info);
+}
+
+#[tokio::test]
+async fn interrupted_before_first_block_reconnects_once_without_pipelining() {
+    let (listener, link, hash, info) = fixture().await;
+    let client = magnet::resolve_with(&link, false, |_| {}, never_direct, &[]);
+    let remote = async {
+        let mut s = reconnect(&listener, hash, &info, false, info.len()).await;
+        assert_eq!(frame(&mut s).await, b"\x14\x2bd8:msg_typei0e5:piecei0ee");
+        // Half-close so a speculative request for block 1 would be observable.
+        s.shutdown().await.unwrap();
+        assert_eq!(s.read(&mut [0; 1]).await.unwrap(), 0);
+    };
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(client, remote)
+    })
+    .await
+    .unwrap();
+    let data = result.unwrap_err().diagnostics.unwrap();
+    assert_eq!(data.peers, 1);
+    assert_eq!(data.reconnect_blocks, Some(0));
+    assert!(timeout(Duration::from_millis(100), listener.accept())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn reconnect_rejects_changed_size_before_requesting_a_missing_block() {
+    let (listener, link, hash, info) = fixture().await;
+    let client = magnet::resolve_with(&link, false, |_| {}, never_direct, &[]);
+    let remote = async {
+        let mut s = reconnect(&listener, hash, &info, true, info.len() + 1).await;
+        assert_eq!(s.read(&mut [0; 1]).await.unwrap(), 0);
+    };
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(client, remote)
+    })
+    .await
+    .unwrap();
+    let data = result.unwrap_err().diagnostics.unwrap();
+    assert_eq!(data.reconnect_blocks, Some(1));
+    assert_eq!(data.system.count(Failure::InvalidSize), 1);
+}
+
+#[tokio::test]
+async fn cancelling_during_reconnect_delay_prevents_new_connections() {
+    let (listener, link, hash, info) = fixture().await;
+    let active = Active::default();
+    let cancel = active.start(1);
+    let client = async {
+        tokio::select! {
+            biased;
+            _ = cancel => {},
+            _ = magnet::resolve_with(&link, true, |_| {}, never_direct, &[]) => panic!("expected cancellation"),
+        }
+    };
+    let remote = async {
+        let mut s = handshake(&listener, hash, info.len()).await;
+        expect_metadata_requests(&mut s).await;
+        s.shutdown().await.unwrap();
+        // The resolver has seen EOF and dropped its first socket.
+        assert_eq!(s.read(&mut [0; 1]).await.unwrap(), 0);
+        active.clear(1);
+        assert!(timeout(Duration::from_millis(750), listener.accept())
+            .await
+            .is_err());
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(client, remote);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn both_routes_share_a_single_reconnect_budget() {
+    let (listener, link, hash, info) = fixture().await;
+    let client = magnet::resolve_with(&link, true, |_| {}, || Ok(PeerRoute::System), &[]);
+    let remote = async {
+        let mut retry = reconnect(&listener, hash, &info, false, info.len()).await;
+        assert_eq!(
+            frame(&mut retry).await,
+            b"\x14\x2bd8:msg_typei0e5:piecei0ee"
+        );
+        drop(retry);
+        // The direct phase may attempt this candidate, but may not reconnect again.
+        let mut fallback = handshake(&listener, hash, info.len()).await;
+        expect_metadata_requests(&mut fallback).await;
+        drop(fallback);
+    };
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(client, remote)
+    })
+    .await
+    .unwrap();
+    let data = result.unwrap_err().diagnostics.unwrap();
+    assert_eq!(data.reconnect_blocks, Some(0));
+    assert_eq!(data.system.count(Failure::ReceiveInterrupted), 1);
+    assert_eq!(data.direct.count(Failure::ReceiveInterrupted), 1);
+}

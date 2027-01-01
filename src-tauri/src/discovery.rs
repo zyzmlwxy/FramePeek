@@ -280,10 +280,23 @@ fn decode(packet: &[u8], tx: Tx) -> Option<Reply> {
         }
     }
     if let Some(values) = body.get(b"values") {
-        for value in values.list()?.iter().take(MAX_PEERS) {
-            // Mixed IPv4/IPv6 lists are legal. Only emit compact IPv4 entries.
-            if let Some(addr) = compact(value.bytes()?) {
-                reply.peers.push(addr);
+        let values = values.list()?;
+        if let [value] = values {
+            // Some Mainline replies pack all endpoints into one list item.
+            // Never split a possible IPv6 sequence or a truncated address.
+            let bytes = value.bytes()?;
+            let (endpoints, rest) = bytes.as_chunks::<6>();
+            if rest.is_empty() && !bytes.len().is_multiple_of(18) {
+                for endpoint in endpoints.iter().take(MAX_PEERS) {
+                    reply.peers.push(compact(endpoint)?);
+                }
+            }
+        } else {
+            // BEP 5 / 32: one endpoint per item, possibly mixed IPv4/IPv6.
+            for value in values.iter().take(MAX_PEERS) {
+                if let Some(addr) = compact(value.bytes()?) {
+                    reply.peers.push(addr);
+                }
             }
         }
     }
@@ -341,6 +354,31 @@ pub(crate) mod tests {
         assert!(decode(&response(tx, b"5:nodes3:bad"), tx).is_none());
         assert!(decode(&[b'l'; MAX_PACKET + 1], tx).is_none());
         assert!(decode(&query([0; 20], None, tx), tx).is_none());
+    }
+
+    #[test]
+    fn unpack_single_ipv4_values_item_without_guessing_ambiguous_lengths() {
+        let tx = *b"ab";
+        let peers = |bytes: &[u8]| {
+            let mut payload = format!("6:valuesl{}:", bytes.len()).into_bytes();
+            payload.extend_from_slice(bytes);
+            payload.push(b'e');
+            decode(&response(tx, &payload), tx).unwrap().peers
+        };
+        let pair = b"\x7f\0\0\x01\x1a\xe1\x7f\0\0\x02\x1a\xe2";
+        let first = Addr::new(Ipv4Addr::LOCALHOST, 6881);
+        let second = Addr::new(Ipv4Addr::new(127, 0, 0, 2), 6882);
+        assert_eq!(peers(&pair[..6]), [first]);
+        assert_eq!(peers(pair), [first, second]);
+        let packed = pair.repeat(MAX_PEERS / 2 + 1);
+        for len in [0, 5, 7, 13, 18, 36] {
+            assert!(peers(&packed[..len]).is_empty());
+        }
+        assert_eq!(peers(&packed).len(), MAX_PEERS);
+
+        // A packed string inside a multi-item list must not yield extra peers.
+        let mixed = b"6:valuesl12:abcdefghijkl6:\x7f\0\0\x01\x1a\xe1e";
+        assert_eq!(decode(&response(tx, mixed), tx).unwrap().peers, [first]);
     }
 
     #[test]
@@ -443,6 +481,11 @@ pub(crate) mod tests {
                 for round in 1..=rounds {
                     if round < success_round {
                         respond(&router, &node, b"5:nodes0:").await;
+                    } else if round == 2 {
+                        // Packed endpoints pass through the same duplicate,
+                        // private-address and zero-port filters.
+                        let values = b"6:valuesl24:\x7f\0\0\x01\x1a\xe1\x7f\0\0\x01\x1a\xe1\x0a\0\0\x01\x1a\xe1\x7f\0\0\x01\0\0e";
+                        respond(&router, &node, values).await;
                     } else {
                         let values = b"6:valuesl6:\x7f\0\0\x01\x1a\xe16:\x7f\0\0\x01\x1a\xe16:\x0a\0\0\x01\x1a\xe1e";
                         respond(&router, &node, values).await;
