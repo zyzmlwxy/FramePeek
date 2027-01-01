@@ -1101,6 +1101,11 @@ h1 {
   flex-shrink: 0;
   color: var(--faint);
 }
+.source-note strong {
+  color: var(--soft);
+  font-weight: 600;
+  margin-right: 5px;
+}
 .fallback-hint {
   color: var(--accent);
 }
@@ -1192,6 +1197,13 @@ dialog::backdrop {
   color: var(--accent);
   background: var(--accent-bg);
   border-color: var(--accent);
+}
+select.choice {
+  background-color: var(--well);
+  cursor: pointer;
+}
+.dialog-content .mode-warning {
+  color: var(--accent);
 }
 .network-settings {
   border-top: 1px solid var(--line);

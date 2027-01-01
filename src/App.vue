@@ -33,14 +33,18 @@ import { bytes, inspectMagnet, kind, rows, sample, type Collection, type Entry }
 import {
   cancelMagnet,
   lookupFailure,
+  lookupOnline,
   native,
   resolveMagnet,
   supportsPeerFallback,
   type Lookup,
+  type MagnetMode,
+  type OnlineLookup,
 } from './magnet'
 import DirectorySummary from './DirectorySummary.vue'
 import { parseTorrent } from './torrent'
 import MagnetPanel from './MagnetPanel.vue'
+import OnlinePanel from './OnlinePanel.vue'
 import PreviewPane from './PreviewPane.vue'
 import logo from '../brand.svg'
 import notices from '../THIRD_PARTY_NOTICES.txt?raw'
@@ -50,16 +54,17 @@ const demo = ref(true)
 const featured = ref(true)
 const current = ref<Entry | null>(sample.files[0])
 const magnet = ref<ReturnType<typeof inspectMagnet> | null>(null)
-const lookup = ref<Lookup | null>(null)
+const lookup = ref<Lookup | OnlineLookup | null>(null)
+const savedSummary = ref<Extract<OnlineLookup, { status: 'summary' }> | null>(null)
+const magnetMode = ref<MagnetMode>('online')
+const modeSaveFailed = ref(false)
 const fallbackSupported = ref(false)
 const fallbackPeers = ref(false)
 const fallbackSaveFailed = ref(false)
 const fallbackEnabled = computed(() => fallbackSupported.value && fallbackPeers.value)
-const showFallback = computed(() =>
-  lookup.value?.status === 'resolving' ? lookup.value.fallback : fallbackEnabled.value,
+const usingDirect = computed(() =>
+  lookup.value?.mode === 'bt' && lookup.value.status === 'resolving' && lookup.value.direct,
 )
-const resolving = computed(() => lookup.value?.status === 'resolving')
-const usingDirect = computed(() => lookup.value?.status === 'resolving' && lookup.value.direct)
 // The submitted link stays in memory only, for retrying the same request.
 const pendingLink = ref('')
 const fromMagnet = ref(false)
@@ -80,8 +85,14 @@ const displayed = computed(() => tree.value.flatMap((row) => (row.entry ? [row.e
 const selectedIndex = computed(() => displayed.value.findIndex((f) => f.path === current.value?.path))
 const total = computed(() => bytes(data.value.files.reduce((n, f) => n + f.size, 0)))
 const status = computed(() => {
+  if (lookup.value?.mode === 'online') {
+    return {
+      lead: lookup.value.status === 'resolving' ? '在线查询中' : '在线解析',
+      detail: '未连接 BT 网络',
+    }
+  }
   if (usingDirect.value) return { lead: '直连 BT 节点中', detail: '仅获取目录' }
-  if (resolving.value) return { lead: '联网解析中', detail: '仅获取目录' }
+  if (lookup.value?.status === 'resolving') return { lead: '联网解析中', detail: '仅获取目录' }
   if (!lookup.value && !magnet.value && fromMagnet.value) {
     return { lead: '目录已校验', detail: '未请求媒体分片' }
   }
@@ -104,7 +115,10 @@ onMounted(async () => {
     light.value = localStorage.getItem('theme') === 'light'
     const saved = Number(localStorage.getItem('radius'))
     if ([2, 5, 15].includes(saved)) seconds.value = saved
-    if (native) fallbackPeers.value = localStorage.getItem('fallbackPeers') === 'true'
+    if (native) {
+      if (localStorage.getItem('magnetMode') === 'bt') magnetMode.value = 'bt'
+      fallbackPeers.value = localStorage.getItem('fallbackPeers') === 'true'
+    }
   } catch {
     /* Local storage is optional in file viewers. */
   }
@@ -113,7 +127,7 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => {
   invalidate()
-  pendingLink.value = ''
+  clearLookup()
 })
 watch([light, seconds], () => {
   try {
@@ -145,18 +159,30 @@ function invalidate() {
   if (state?.status === 'resolving') void cancelMagnet(state.id).catch(() => {})
   return epoch
 }
+function clearLookup() {
+  lookup.value = null
+  savedSummary.value = null
+  pendingLink.value = ''
+}
 function resetView() {
   invalidate()
   clearView()
   link.value = ''
   error.value = ''
   magnet.value = null
-  lookup.value = null
-  pendingLink.value = ''
+  clearLookup()
 }
 function clearLink() {
   link.value = ''
   error.value = ''
+}
+function saveMagnetMode() {
+  try {
+    localStorage.setItem('magnetMode', magnetMode.value)
+    modeSaveFailed.value = false
+  } catch {
+    modeSaveFailed.value = true
+  }
 }
 function savePeerFallback() {
   try {
@@ -207,8 +233,7 @@ function applyCollection(collection: Collection, magnetSource: boolean) {
   link.value = ''
   error.value = ''
   magnet.value = null
-  lookup.value = null
-  pendingLink.value = ''
+  clearLookup()
   fromMagnet.value = magnetSource
   demo.value = false
   data.value = collection
@@ -218,17 +243,30 @@ function applyCollection(collection: Collection, magnetSource: boolean) {
 async function startLookup(
   raw: string,
   metadata: { name: string; hash: string },
+  mode: MagnetMode,
 ) {
   if (!native) return
   const id = invalidate()
-  // Settings changed during a lookup apply to the next submission or retry.
-  const fallback = fallbackEnabled.value
   pendingLink.value = raw
   error.value = ''
+  if (mode === 'online') {
+    lookup.value = { ...metadata, mode, status: 'resolving', id }
+    try {
+      const summary = await lookupOnline(metadata.hash, id)
+      if (id === epoch) lookup.value = { ...metadata, mode, status: 'summary', summary }
+    } catch (e) {
+      if (id !== epoch) return
+      const message = typeof e === 'string' && e ? e : '在线查询失败，请稍后重试。'
+      lookup.value = { ...metadata, mode, status: 'failed', message }
+    }
+    return
+  }
+
+  const fallback = fallbackEnabled.value
   lookup.value = {
+    ...metadata,
+    mode,
     status: 'resolving',
-    name: metadata.name,
-    hash: metadata.hash,
     id,
     fallback,
     direct: false,
@@ -243,27 +281,35 @@ async function startLookup(
       id,
       (progress) => {
         const state = lookup.value
-        if (id === epoch && state?.status === 'resolving') Object.assign(state, progress)
+        if (id === epoch && state?.mode === 'bt' && state.status === 'resolving') Object.assign(state, progress)
       },
       fallback,
     )
     if (id === epoch) applyCollection(collection, true)
   } catch (e) {
     if (id !== epoch) return
-    lookup.value = { ...metadata, status: 'failed', ...lookupFailure(e) }
+    lookup.value = { ...metadata, mode, status: 'failed', ...lookupFailure(e) }
   }
 }
 function cancelLookup() {
   const state = lookup.value
   if (!state || state.status !== 'resolving') return
   invalidate()
-  lookup.value = { status: 'cancelled', name: state.name, hash: state.hash }
+  lookup.value = { mode: state.mode, status: 'cancelled', name: state.name, hash: state.hash }
 }
-function retryLookup() {
+function retryLookup(mode?: MagnetMode) {
   const state = lookup.value
   const raw = pendingLink.value
   if (!state || state.status === 'resolving' || !raw) return
-  startLookup(raw, { name: state.name, hash: state.hash })
+  if (mode === 'bt' && state.status === 'summary') savedSummary.value = state
+  // A retry never silently sends a link to a different destination.
+  startLookup(raw, { name: state.name, hash: state.hash }, mode ?? state.mode)
+}
+function restoreSummary() {
+  if (!savedSummary.value || lookup.value?.mode !== 'bt' || lookup.value.status === 'resolving') return
+  invalidate()
+  lookup.value = savedSummary.value
+  savedSummary.value = null
 }
 function parseLink() {
   let metadata: ReturnType<typeof inspectMagnet>
@@ -283,7 +329,7 @@ function parseLink() {
     magnet.value = metadata
     return
   }
-  startLookup(raw, metadata)
+  startLookup(raw, metadata, magnetMode.value)
 }
 async function openFile(file?: File) {
   if (!file) return
@@ -296,8 +342,7 @@ async function openFile(file?: File) {
     return
   }
   const ticket = invalidate()
-  lookup.value = null
-  pendingLink.value = ''
+  clearLookup()
   error.value = ''
   try {
     const buffer = await file.arrayBuffer()
@@ -404,21 +449,36 @@ function drop(e: DragEvent) {
       </form>
       <p v-if="native" class="source-note">
         <Info :size="14" />
-        <span>
-          仅获取目录。节点和 Tracker 可见你的 IP 和资源标识。
-          <span v-if="showFallback" class="fallback-hint">
-            {{ resolving ? '本次允许失败后尝试直连' : '已启用「失败后尝试直连」' }}，可能暴露真实出口 IP 并消耗移动流量。
+        <span v-if="magnetMode === 'online'">
+          <strong>提交方式 · 在线解析</strong>仅向 whatslink.info 发送资源标识，不附带名称或 Tracker。服务可见你的 IP。
+        </span>
+        <span v-else>
+          <strong>提交方式 · BT 解析</strong>仅获取目录。节点和 Tracker 可见你的 IP 和资源标识。
+          <span v-if="fallbackEnabled" class="fallback-hint">
+            已启用「失败后尝试直连」，可能暴露真实出口 IP 并消耗移动流量。
           </span>
         </span>
       </p>
       <div v-if="error" class="error" role="alert">
         {{ error }}<button class="icon push" aria-label="关闭提示" @click="error = ''"><X /></button>
       </div>
-      <MagnetPanel
-        v-if="lookup"
+      <OnlinePanel
+        v-if="lookup?.mode === 'online'"
         :state="lookup"
+        :fallback="fallbackEnabled"
         @cancel="cancelLookup"
-        @retry="retryLookup"
+        @retry="retryLookup()"
+        @directory="retryLookup('bt')"
+        @pick="fileInput?.click()"
+      />
+      <MagnetPanel
+        v-else-if="lookup"
+        :state="lookup"
+        :fallback="fallbackEnabled"
+        :can-return="!!savedSummary"
+        @back="restoreSummary"
+        @cancel="cancelLookup"
+        @retry="retryLookup()"
         @pick="fileInput?.click()"
       />
       <div v-else-if="magnet" class="magnet-details panel">
@@ -540,7 +600,7 @@ function drop(e: DragEvent) {
       </main>
       <footer :class="{ direct: usingDirect }">
         <ShieldCheck :size="15" />{{ status.lead }}<span class="dot"></span>{{ status.detail
-        }}<span class="push version">FramePeek 0.2.5</span>
+        }}<span class="push version">FramePeek 0.2.6</span>
       </footer>
       <dialog ref="menu" aria-label="选项" @click.self="menu?.close()">
         <div class="dialog-inner">
@@ -549,6 +609,24 @@ function drop(e: DragEvent) {
             <button class="icon push" aria-label="关闭" @click="menu?.close()"><X /></button>
           </header>
           <div v-if="modal === 'settings'" class="dialog-content">
+            <template v-if="native">
+              <h3><label for="magnet-mode">磁力解析方式</label></h3>
+              <select
+                id="magnet-mode"
+                v-model="magnetMode"
+                class="choice"
+                aria-label="磁力解析方式"
+                @change="saveMagnetMode"
+              >
+                <option value="online">在线摘要 · whatslink.info</option>
+                <option value="bt">BT 节点 · 获取文件目录</option>
+              </select>
+              <p v-if="magnetMode === 'online'">
+                在线服务可见你的 IP 和资源标识。需要完整目录时，可手动连接 BT 节点。
+              </p>
+              <p v-else>仅通过 BT 网络获取目录，不查询在线服务。节点和 Tracker 可见你的 IP 和资源标识。</p>
+              <p v-if="modeSaveFailed" class="mode-warning" role="alert">解析方式未能保存，重启后请重新检查。</p>
+            </template>
             <h3>模拟取帧范围</h3>
             <p>选择目标时间前后的片段长度。当前仅计算范围，不会下载视频。</p>
             <button
@@ -572,7 +650,7 @@ function drop(e: DragEvent) {
                 失败后尝试直连
               </label>
               <p id="fallback-info">
-                先走系统路由（含 VPN/TUN）。找到节点却无法获取有效目录时，仅对已尝试过的 BT 节点直连重试一轮。DNS、DHT 和 Tracker 仍走系统路由。
+                仅影响 BT 解析。先走系统路由（含 VPN/TUN）。无法获取有效目录时，仅对已尝试过的 BT 节点直连重试一轮。DNS、DHT 和 Tracker 仍走系统路由。
               </p>
               <p id="fallback-privacy">直连可能暴露真实出口 IP 并消耗移动流量。</p>
               <p v-if="fallbackSaveFailed" role="alert">设置未能保存，重启后请重新检查。</p>
@@ -582,9 +660,10 @@ function drop(e: DragEvent) {
           </div>
           <div v-else class="dialog-content help">
             <h3>磁力链接与种子</h3>
-            <p v-if="native">
-              粘贴 BT v1 或混合磁力链接，点击「解析链接」联网获取文件目录。解析最多等待 60 秒，可取消或重试。成功后可搜索文件、按类型筛选或折叠文件夹。
-            </p>
+            <template v-if="native">
+              <p>粘贴 BT v1 或混合磁力链接，点击「解析」默认查询 whatslink.info。服务只提供资源摘要，无法校验完整目录。应用不加载在线截图。</p>
+              <p>需要搜索、筛选文件时，选择「通过 BT 获取目录」，也可在设置中切换默认方式。BT 解析最多等待 60 秒。重试沿用上次的方式。</p>
+            </template>
             <p v-else>
               网页版仅在本地识别磁力链接的名称和哈希，不连接 BT 网络。联网获取文件目录需要
               Windows 或 Android 客户端。
@@ -593,7 +672,7 @@ function drop(e: DragEvent) {
             <template v-if="fallbackSupported">
               <h3>BT 节点连接</h3>
               <p>
-                在设置中开启「失败后尝试直连」后，每次解析或重试都会先走系统路由（含 VPN/TUN），找到节点却无法获取有效目录时才尝试直连。
+                在设置中开启「失败后尝试直连」后，每次 BT 解析或重试都会先走系统路由（含 VPN/TUN），找到节点却无法获取有效目录时才尝试直连。
               </p>
               <p>Android 未检测到活动 VPN 或找不到可用的底层网络时，会跳过直连。</p>
               <p>直连可能暴露真实出口 IP 并消耗移动流量。DNS、DHT 和 Tracker 仍走系统路由。</p>
@@ -602,10 +681,10 @@ function drop(e: DragEvent) {
             <p>选择示例视频，点击时间轴或拖动后松开，查看对应时刻的插画。选择照片可直接查看示例图。</p>
             <h3>隐私</h3>
             <p v-if="native">
-              解析时会联系 DHT、Tracker 和节点，对方可见你的 IP 和资源标识。应用不请求媒体分片，不做种。取消或失败时，链接仅在内存中保留以供重试，诊断结果不写入历史。
+              在线解析仅向 whatslink.info 发送资源标识。BT 解析会联系 DHT、Tracker 和节点。对方可见你的 IP 和资源标识。取消无法撤回已发出的请求。链接和结果仅保留在内存中。应用不请求媒体分片，不做种。
             </p>
             <p v-else>网页版不连接 BT 网络。</p>
-            <p>应用只在本机保存主题、模拟取帧范围<span v-if="fallbackSupported">和失败后直连设置</span>。</p>
+            <p>应用只在本机保存主题、模拟取帧范围<span v-if="native">、磁力解析方式</span><span v-if="fallbackSupported">和失败后直连设置</span>。</p>
             <details>
               <summary>第三方组件许可</summary>
               <pre>{{ notices }}</pre>

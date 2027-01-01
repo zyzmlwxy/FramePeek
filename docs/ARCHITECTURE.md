@@ -1,23 +1,34 @@
 # FramePeek 技术架构
 
-Windows 10/11 x64 和 Android ARM64 共用 Vue 3 界面和 Rust 原生核心。Tauri 2 提供 WebView、命令调用和进度通道。普通浏览器和离线 HTML 运行同一套前端，无法调用 Rust 的 BT 解析命令。
+Windows 10/11 x64 和 Android ARM64 共用 Vue 3 界面和 Rust 原生核心。Tauri 2 提供 WebView、命令调用和进度通道。普通浏览器和离线 HTML 运行同一套前端，无法调用原生联网命令。
 
-## 从输入到文件树
+## 输入和结果
 
 | 入口 | 处理路径 | 结果 |
 | --- | --- | --- |
 | 本地 `.torrent` | `App.vue` 用 File API 读取，`torrent.ts` 的 `parseTorrent` 解析顶层字典中的 `info` | 离线目录，不访问种子内的 Tracker |
-| 客户端磁力链接 | `media.ts` 初检 → `magnet.ts` 调用 Rust → `parseMetadata` 解析已校验的原始 `info` 字节 | 真实目录 |
-| 网页磁力链接 | `media.ts` 的 `inspectMagnet` 在本地读取显示名和标识 | 仅显示摘要，不查询 BT 网络 |
+| 客户端磁力链接，默认在线解析 | `media.ts` 提取标识 → `lookup_online` 查询 whatslink.info | 未校验的资源摘要，无逐文件目录 |
+| 客户端磁力链接，用户选择 BT | `resolve_magnet` 获取元数据 → `parseMetadata` 解析已校验的原始 `info` 字节 | 真实目录 |
+| 网页磁力链接 | `media.ts` 的 `inspectMagnet` 在本地读取显示名和标识 | 仅显示链接自带的信息，不联网 |
 | 内置示例 | `media.ts` 的 `sample` 提供虚构文件和时长，`scene.ts` 绘制 Canvas 插画 | 模拟图片与时间轴取帧 |
 
 两种目录入口共用 `src/torrent.ts` 的文件和路径检查，输入各限 8 MiB。优先读 v1 多文件列表或单文件长度，缺少这两项时读取基本的 v2 文件树。解析器限制嵌套、条目数量和路径长度，拒绝危险根名称并跳过不安全的文件路径。输出只保留集合名称、文件相对路径和大小，不能据此判断文件是否可下载。
 
-`src/App.vue` 管理资源切换、搜索、筛选、折叠和选中项。`media.ts` 的 `rows` 生成展开的目录行，界面每次加载 200 行。`DirectorySummary.vue` 汇总分类，`PreviewPane.vue` 显示文件信息和示例。`style.css` 在宽度不超过 780 px 时改用单列，未选中文件时优先展示列表。主题、模拟取帧范围和「失败后尝试直连」设置保存在 `localStorage`，链接和目录只保留在内存中。
+`src/App.vue` 管理资源切换、搜索、筛选、折叠和选中项。`media.ts` 的 `rows` 生成展开的目录行，界面每次加载 200 行。`DirectorySummary.vue` 汇总分类，`PreviewPane.vue` 显示文件信息和示例。`style.css` 在宽度不超过 780 px 时改用单列，未选中文件时优先展示列表。主题、模拟取帧范围、磁力解析方式（`magnetMode`）和「失败后尝试直连」设置保存在 `localStorage`，链接、摘要和目录只保留在内存中。
 
 ## 原生磁力解析
 
-`src-tauri/src/main.rs` 调用 `lib.rs` 的 `run`，移动端也使用这个入口。前端通过 `supports_peer_fallback` 查询平台能力，通过 `resolve_magnet` 传入链接、请求 ID、进度通道与是否允许直连重试的 `fallbackPeers` 参数。
+`src-tauri/src/main.rs` 调用 `lib.rs` 的 `run`，移动端也使用这个入口。用户提交链接后，`App.vue` 按解析方式选择一个命令。在线查询不会同时启动 BT，未命中也不自动转入 BT。
+
+### 在线摘要
+
+`magnet.ts` 只向 `lookup_online(hash, id)` 传入资源标识和本地请求 ID。`online.rs` 复用 `magnet::v1_hash` 校验标识，将 Base32 或十六进制输入统一为小写十六进制，重新构造仅含 `xt=urn:btih:…` 的磁力链接。HTTPS GET 请求的目标固定为 [whatslink.info](https://whatslink.info/) 的 `/api/v1/link`，查询参数 `url` 不含显示名、Tracker、指定节点或本地请求 ID。请求限时 15 秒，响应体上限 128 KiB，不跟随重定向，不自动重试。
+
+`OnlinePanel.vue` 仅显示服务返回的名称、总大小、文件数和类型。客户端不加载截图，不访问响应中的 URL。摘要缺少原始 `info` 字节，无法校验种子或推导各文件的路径、分片位置。即使只有一个文件也不创建目录条目。用户主动选择 BT 后，前端才将留在内存中的原始链接交给 BT 解析命令。
+
+### BT 目录
+
+前端通过 `supports_peer_fallback` 查询平台能力，通过 `resolve_magnet` 传入链接、请求 ID、进度通道与是否允许直连重试的 `fallbackPeers` 参数。
 
 1. `magnet.rs` 独立检查 16 KiB 上限，选择首个有效的 v1 `btih`，支持十六进制和 Base32。含 `btih` 的混合链接可用，纯 v2 链接只能在前端识别标识。
 2. 先加入链接中的最多 8 个 `x.pe` 地址，再并发查询只读 IPv4 DHT 与链接内最多 12 个 HTTP(S) 或 UDP Tracker。候选地址经通道送入解析器，边发现边连接。
@@ -42,9 +53,9 @@ Windows 10/11 x64 和 Android ARM64 共用 Vue 3 界面和 Rust 原生核心。T
 
 ### 取消和重试
 
-`App.vue` 以递增的 `epoch` 标记异步操作，切换资源或取消后忽略过期的文件读取、进度和结果。`lib.rs` 的 `Active` 只保存一个请求 ID 和一次性信号发送端。新请求替换旧发送端，`cancel_magnet` 只清除 ID 匹配的请求。失败或取消后，前端在内存中保留原链接供重试，重试创建新请求。
+`App.vue` 以递增的 `epoch` 标记异步操作，切换资源或取消后忽略过期的文件读取、进度和结果。两种解析方式共用 `lib.rs` 的 `Active`，只保存一个请求 ID 和一次性信号发送端。新请求替换旧发送端，`cancel_magnet` 只清除 ID 匹配的请求。取消无法撤回已发送的请求。重试沿用原解析方式，使用新的请求 ID，修改解析方式只影响下次提交。
 
-## 网络边界与故障定位
+## BT 网络边界与故障定位
 
 - `discovery.rs` 使用带只读标志的随机目标 `find_node` 引导，再以 `get_peers` 查找分享者，不发送 `announce_peer`。首轮没有可用地址时重新引导。首轮有地址但所有候选在系统路由下均失败时，若时间和地址额度允许，也会补查新节点。两种情况共用最多两轮的限制，每轮最多 12 秒，补查不再向 Tracker 发送 announce。
 - DHT 的 `values` 既支持按地址分项的列表，也兼容部分 Mainline 客户端在单项中拼接多个紧凑 IPv4 地址的格式。只拆分长度为 6 的倍数且不为 18 的倍数的单项，避免误把 IPv6 拆为多个目标。在单包 2048 字节范围内解析完整地址项，先过滤和去重，再应用候选数量限制。每轮最多 72 次查询、8 个并发。首轮最多保留 8 个尚未查询的最近节点，第二轮在引导地址解析结束后再加入队列。引导地址优先于同 IP 的未发送转介地址。所有队列在本次解析结束时丢弃。

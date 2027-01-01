@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { Check, FolderInput, Info, RotateCcw, Search, X } from '@lucide/vue'
+import { ArrowLeft, Check, FolderInput, Info, RotateCcw, Search, X } from '@lucide/vue'
 import { bytes } from './media'
 
 import type { Lookup, Progress } from './magnet'
 
-const props = defineProps<{ state: Lookup }>()
-const emit = defineEmits<{ cancel: []; retry: []; pick: [] }>()
+const props = defineProps<{ state: Lookup; fallback: boolean; canReturn: boolean }>()
+const emit = defineEmits<{ cancel: []; retry: []; pick: []; back: [] }>()
 
 const steps: { key: Progress['phase']; label: string; hint: string }[] = [
   { key: 'discovering', label: '搜索节点', hint: '正在查找分享该资源的节点' },
@@ -146,7 +146,12 @@ const symbol = computed(() =>
       </dl>
       <p class="metric-note">
         <Info :size="14" />
-        <span>{{ note }}</span>
+        <span>
+          {{ note }}
+          <span v-if="state.fallback" class="fallback-hint">
+            本次允许失败后尝试直连，可能暴露真实出口 IP 并消耗移动流量。
+          </span>
+        </span>
       </p>
       <div class="magnet-actions">
         <button type="button" class="magnet-button" @click="emit('cancel')">
@@ -195,9 +200,15 @@ const symbol = computed(() =>
       </section>
       <p class="metric-note">
         <Info :size="14" />
-        <span>{{ diagnostics ? '链接和诊断结果' : '链接' }}仅保留在内存中，可直接重试。</span>
+        <span>
+          重试仍通过 BT 获取目录，节点和 Tracker 可见你的 IP 和资源标识。
+          <span v-if="fallback" class="fallback-hint">已开启失败后尝试直连，可能暴露真实出口 IP 并消耗移动流量。</span>
+        </span>
       </p>
       <div class="magnet-actions">
+        <button v-if="canReturn" type="button" class="magnet-button" @click="emit('back')">
+          <ArrowLeft :size="16" />返回在线摘要
+        </button>
         <button type="button" class="magnet-button accent" @click="emit('retry')">
           <RotateCcw :size="16" />重试
         </button>

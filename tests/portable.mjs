@@ -63,6 +63,7 @@ for (const mobile of [false, true]) {
     await page.getByText('网页版不连接 BT 网络').waitFor()
     await page.getByRole('button', { name: '设置', exact: true }).click()
     assert.equal(await page.getByRole('checkbox').count(), 0)
+    assert.equal(await page.getByLabel('磁力解析方式').count(), 0)
     await page.getByRole('button', { name: '完成' }).click()
     await page.locator('input[type=file]').setInputFiles({
       name: 'local.torrent',
@@ -88,6 +89,11 @@ function mockNative(metadata) {
       const { progress, ...request } = args
       window.calls.push({ command, ...request })
       if (command === 'cancel_magnet') return window.lookup.reject('已取消解析')
+      if (command === 'lookup_online') {
+        return new Promise((finish, reject) => {
+          window.lookup = { finish, reject }
+        })
+      }
       if (command !== 'resolve_magnet') throw new Error(command)
       return new Promise((resolve, reject) => {
         window.lookup = {
@@ -102,7 +108,57 @@ function mockNative(metadata) {
   }
 }
 
+const storage = (page) => page.evaluate(() => [Object.entries(localStorage), Object.entries(sessionStorage)])
+
 for (const mobile of [false, true]) {
+  test(`模拟 ${mobile ? '手机' : '桌面'} IPC，默认只查在线摘要，手动选择 BT 才获取目录`, async (t) => {
+    const viewport = mobile ? { width: 360, height: 800 } : { width: 1230, height: 830 }
+    const page = await openPage(t, viewport, mockNative)
+    const panel = page.getByLabel('在线解析', { exact: true })
+    const link = magnet + '&tr=https%3A%2F%2Ftracker.invalid%2Fprivate&x.pe=127.0.0.1:1234'
+    const saved = await storage(page)
+    assert.match(await page.locator('.source-note').innerText(), /whatslink\.info.*资源标识.*IP/)
+    await page.getByLabel('磁力链接', { exact: true }).fill(link)
+    assert.deepEqual(await page.evaluate(() => window.calls), [])
+    await page.getByRole('button', { name: /^解析/ }).click()
+    const [first] = await page.evaluate(() => window.calls)
+    assert.ok(Number.isInteger(first.id))
+    assert.deepEqual(first, { command: 'lookup_online', hash: 'ab'.repeat(20), id: first.id })
+
+    // Even one reported file in a folder does not give us a filename or file tree.
+    const name = '<img src="https://example.invalid/image">' + 'x'.repeat(90)
+    await page.evaluate((name) => window.lookup.finish({
+      name, size: 1073741824, count: 1, fileType: 'folder',
+    }), name)
+    await panel.getByRole('heading', { name: '在线摘要' }).waitFor()
+    assert.match(await panel.innerText(), /whatslink\.info/)
+    assert.match(await panel.innerText(), /未校验/)
+    assert.ok((await panel.textContent()).includes(name))
+    assert.deepEqual(await panel.locator('dd').allInnerTexts(), ['1 GB', '1 个', '文件夹'])
+    assert.equal(await panel.locator('img, video, canvas').count(), 0)
+    assert.equal(await page.getByLabel('文件列表').count(), 0)
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    assert.deepEqual(await storage(page), saved)
+    assert.deepEqual(await page.evaluate(() => window.calls), [first])
+
+    await panel.getByRole('button', { name: '通过 BT 获取目录' }).click()
+    const [, second] = await page.evaluate(() => window.calls)
+    assert.notEqual(first.id, second.id)
+    assert.deepEqual(second, { command: 'resolve_magnet', id: second.id, link, fallbackPeers: false })
+    // Neither cancelling nor failing the manual lookup should cost another API call.
+    if (mobile) await page.getByRole('button', { name: '取消解析' }).click()
+    else await page.evaluate(() => window.lookup.reject('未找到候选地址'))
+    await page.getByRole('button', { name: '返回在线摘要' }).click()
+    await panel.getByRole('heading', { name: '在线摘要' }).waitFor()
+    assert.ok((await panel.textContent()).includes(name))
+    assert.equal(await page.evaluate(() => window.calls.filter((c) => c.command === 'lookup_online').length), 1)
+    await panel.getByRole('button', { name: '通过 BT 获取目录' }).click()
+    await page.evaluate(() => window.lookup.finish())
+    await page.getByRole('button', { name: /one\.mp4/ }).waitFor()
+    assert.equal(await panel.count(), 0)
+    assert.deepEqual(await storage(page), saved)
+  })
+
   test(`模拟 ${mobile ? 'Android' : 'Windows'} IPC，失败后直连设置刷新后保留，只影响后续请求`, async (t) => {
     const viewport = mobile ? { width: 360, height: 800 } : { width: 1230, height: 830 }
     const page = await openPage(t, viewport, mockNative)
@@ -116,6 +172,9 @@ for (const mobile of [false, true]) {
 
     assert.equal(await page.getByRole('checkbox').count(), 0)
     await settings.click()
+    const mode = page.getByLabel('磁力解析方式')
+    assert.equal(await mode.inputValue(), 'online')
+    await mode.selectOption('bt')
     assert.equal(await fallback.isChecked(), false)
     const dialog = page.getByRole('dialog')
     assert.match(await dialog.innerText(), /真实出口 IP.*移动流量/)
@@ -131,6 +190,7 @@ for (const mobile of [false, true]) {
     await fallback.check()
     await page.reload()
     await settings.click()
+    assert.equal(await mode.inputValue(), 'bt')
     assert.equal(await fallback.isChecked(), true)
     await done.click()
     await input.fill(magnet)
@@ -174,11 +234,11 @@ for (const mobile of [false, true]) {
     const report = page.getByLabel('本次解析诊断')
     const retry = page.getByRole('button', { name: '重试' })
     const progress = page.getByRole('progressbar')
-    const storage = () => page.evaluate(() => [Object.entries(localStorage), Object.entries(sessionStorage)])
     await page.getByRole('button', { name: '设置', exact: true }).click()
+    await page.getByLabel('磁力解析方式').selectOption('bt')
     await page.getByRole('checkbox', { name: '失败后尝试直连' }).check()
     await page.getByRole('button', { name: '完成' }).click()
-    const saved = await storage()
+    const saved = await storage(page)
     await page.getByLabel('磁力链接').fill(magnet)
     await page.getByRole('button', { name: /^解析/ }).click()
     await page.evaluate(() => window.lookup.report(false))
@@ -211,7 +271,7 @@ for (const mobile of [false, true]) {
     assert.match(await report.getByLabel('直连重试').innerText(), /已收到部分元数据，后续块超时 2 次\s+大小未知，等待首块超时 2 次/)
     await report.getByText('已沿原路由尝试重连，保留了 2 个完整元数据块。').waitFor()
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
-    assert.deepEqual(await storage(), saved)
+    assert.deepEqual(await storage(page), saved)
 
     await retry.click()
     assert.equal(await report.count(), 0)
@@ -253,6 +313,49 @@ for (const mobile of [false, true]) {
   })
 }
 
+test('在线查询失败或取消后不自动连接 BT，重试保持原方式并忽略旧结果', async (t) => {
+  const page = await openPage(t, { width: 360, height: 800 }, mockNative)
+  const panel = page.getByLabel('在线解析', { exact: true })
+  const retry = panel.getByRole('button', { name: '重试' })
+  await page.getByLabel('磁力链接', { exact: true }).fill(magnet)
+  await page.getByRole('button', { name: /^解析/ }).click()
+  await page.evaluate(() => window.lookup.reject('在线服务暂不可用'))
+  await panel.getByRole('alert').filter({ hasText: '在线服务暂不可用' }).waitFor()
+
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await page.getByLabel('磁力解析方式').selectOption('bt')
+  await page.getByRole('checkbox', { name: '失败后尝试直连' }).check()
+  await page.getByRole('button', { name: '完成' }).click()
+  const saved = await storage(page)
+  await retry.click()
+  // Simulate a response already on its way when cancel reaches the host.
+  await page.evaluate(() => {
+    window.finishLate = window.lookup.finish
+    window.lookup.reject = () => {}
+  })
+  await panel.getByRole('button', { name: '取消解析' }).click()
+  await panel.getByRole('heading', { name: '已取消解析' }).waitFor()
+  await retry.click()
+  await page.evaluate(() => window.lookup.finish({
+    name: '多文件合集', count: 12, size: null, fileType: 'unknown',
+  }))
+  await panel.getByRole('heading', { name: '在线摘要' }).waitFor()
+  await page.evaluate(() => window.finishLate({
+    name: '过期的结果', count: 1, size: 42, fileType: 'text',
+  }))
+  assert.deepEqual(await panel.locator('dd').allInnerTexts(), ['未知', '12 个', '未知'])
+  assert.match(await panel.innerText(), /多文件合集/)
+  assert.equal(await page.getByLabel('文件列表').count(), 0)
+  assert.deepEqual(await storage(page), saved)
+  const calls = await page.evaluate(() => window.calls)
+  const [first, second, , third] = calls
+  assert.equal(new Set([first.id, second.id, third.id]).size, 3)
+  const online = (id) => ({ command: 'lookup_online', hash: 'ab'.repeat(20), id })
+  assert.deepEqual(calls, [
+    online(first.id), online(second.id), { command: 'cancel_magnet', id: second.id }, online(third.id),
+  ])
+})
+
 test('本机存储不可写时提示设置未保存，刷新后不自动开启直连', async (t) => {
   const page = await openPage(t, { width: 360, height: 800 }, mockNative)
   await page.evaluate(() => {
@@ -261,10 +364,14 @@ test('本机存储不可写时提示设置未保存，刷新后不自动开启�
   const settings = page.getByRole('button', { name: '设置', exact: true })
   const choice = page.getByRole('checkbox', { name: '失败后尝试直连' })
   await settings.click()
+  const mode = page.getByLabel('磁力解析方式')
+  await mode.selectOption('bt')
+  await page.getByRole('alert').filter({ hasText: '解析方式未能保存' }).waitFor()
   await choice.check()
   await page.getByRole('alert').filter({ hasText: '设置未能保存' }).waitFor()
   assert.equal(await page.getByText(/设置会保留/).count(), 0)
   await page.reload()
   await settings.click()
+  assert.equal(await mode.inputValue(), 'online')
   assert.equal(await choice.isChecked(), false)
 })

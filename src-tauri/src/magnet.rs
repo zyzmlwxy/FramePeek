@@ -26,7 +26,7 @@ const FALLBACK_LIMIT: Duration = Duration::from_secs(15);
 
 fn new_peer_id() -> [u8; 20] {
     let mut id: [u8; 20] = rand::random();
-    id[..8].copy_from_slice(b"-FP0205-");
+    id[..8].copy_from_slice(b"-FP0206-");
     id
 }
 
@@ -37,11 +37,18 @@ struct Magnet {
 }
 
 fn parse_hash(xt: &str) -> Option<[u8; 20]> {
-    let upper = xt.to_ascii_uppercase();
-    let raw = upper.strip_prefix("URN:BTIH:")?.as_bytes();
+    let prefix = "urn:btih:";
+    if !xt.get(..prefix.len())?.eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    v1_hash(&xt[prefix.len()..])
+}
+
+pub(crate) fn v1_hash(hash: &str) -> Option<[u8; 20]> {
+    let raw = hash.as_bytes();
     let bytes = match raw.len() {
         40 => HEXLOWER_PERMISSIVE.decode(raw),
-        32 => BASE32.decode(raw),
+        32 => BASE32.decode(&raw.to_ascii_uppercase()),
         _ => return None,
     }
     .ok()?;

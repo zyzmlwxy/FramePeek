@@ -32,11 +32,34 @@ type Diagnostics = {
 
 type LookupFailure = { message: string; diagnostics?: Diagnostics }
 
-export type Lookup = { name: string; hash: string } & (
+export type MagnetMode = 'online' | 'bt'
+type MagnetInfo = { name: string; hash: string }
+
+export type Lookup = MagnetInfo & { mode: 'bt' } & (
   | ({ status: 'resolving'; id: number; fallback: boolean } & Progress)
   | ({ status: 'failed' } & LookupFailure)
   | { status: 'cancelled' }
 )
+
+export type OnlineSummary = {
+  name: string
+  size: number | null
+  count: number | null
+  fileType: string
+}
+
+export type OnlineLookup = MagnetInfo & { mode: 'online' } & (
+  | { status: 'resolving'; id: number }
+  | { status: 'summary'; summary: OnlineSummary }
+  | { status: 'failed'; message: string }
+  | { status: 'cancelled' }
+)
+
+export async function lookupOnline(hash: string, id: number): Promise<OnlineSummary> {
+  if (!native) throw new Error('请使用 Windows 或 Android 客户端在线解析')
+  // Keep the original link (including dn, tr and x.pe) out of this IPC request.
+  return invoke<OnlineSummary>('lookup_online', { hash, id })
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)

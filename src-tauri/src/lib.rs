@@ -7,6 +7,7 @@ mod direct;
 mod discovery;
 mod magnet;
 mod net;
+mod online;
 mod peer;
 #[cfg(test)]
 mod tests;
@@ -33,6 +34,23 @@ impl Active {
             slot.take();
         }
     }
+
+    // Both lookup modes occupy the same slot. Cancelling or replacing a
+    // request drops its network future, including any pending response body.
+    async fn run<T, E: From<&'static str>>(
+        &self,
+        id: u32,
+        lookup: impl std::future::Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
+        let cancelled = self.start(id);
+        let result = tokio::select! {
+            biased;
+            _ = cancelled => Err("已取消解析".into()),
+            result = lookup => result,
+        };
+        self.clear(id);
+        result
+    }
 }
 
 #[tauri::command]
@@ -49,14 +67,24 @@ async fn resolve_magnet(
     active: tauri::State<'_, Active>,
 ) -> Result<Response, diagnostics::Failure> {
     let fallback = fallback_peers.unwrap_or(false) && supports_peer_fallback();
-    let cancelled = active.start(id);
-    let result = tokio::select! {
-        biased;
-        _ = cancelled => Err("已取消解析".into()),
-        result = magnet::resolve(&link, fallback, |p| { let _ = progress.send(p); }) => result,
-    };
-    active.clear(id);
-    result.map(Response::new)
+    active
+        .run(
+            id,
+            magnet::resolve(&link, fallback, |p| {
+                let _ = progress.send(p);
+            }),
+        )
+        .await
+        .map(Response::new)
+}
+
+#[tauri::command]
+async fn lookup_online(
+    hash: String,
+    id: u32,
+    active: tauri::State<'_, Active>,
+) -> Result<online::Summary, &'static str> {
+    active.run(id, online::lookup(&hash)).await
 }
 
 #[tauri::command]
@@ -70,6 +98,7 @@ pub fn run() {
         .manage(Active::default())
         .invoke_handler(tauri::generate_handler![
             resolve_magnet,
+            lookup_online,
             cancel_magnet,
             supports_peer_fallback
         ])

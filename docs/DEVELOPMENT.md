@@ -16,7 +16,7 @@ source scripts/env.sh
 
 - 新终端只需再次执行 `source scripts/env.sh`。脚本不修改登录配置，Node 和 pnpm 的安装位置在用户目录下。
 - 镜像已有系统包时可加 `--skip-system`。缺少 sudo 和 WebKitGTK 时，可在宿主机用该参数开发前端，在有系统包的 Ubuntu 容器或 Actions 的 Rust 任务中跑原生检查。`pkg-config --modversion webkit2gtk-4.1` 可确认环境。
-- 前端用 `pnpm dev`，桌面联调用 `pnpm tauri dev --features local-fixtures`。后者需要图形会话，仅允许回环地址。检查与测试见 [TESTING.md](TESTING.md)。
+- 前端用 `pnpm dev`，桌面联调用 `pnpm tauri dev --features local-fixtures`。后者需要图形会话，仅允许回环地址，不访问在线服务。联调 BT 前先在设置中选择 BT。在线摘要用模拟 IPC 验证，见 [测试指南](TESTING.md)。
 - 保留 `pnpm-lock.yaml` 和 `src-tauri/Cargo.lock`。升级依赖时检查实际锁文件差异，重新验证网页、Windows 和 Android。Rust stable 会滚动更新，Runner 与 SDK 补丁也可能变化，排查时记录日志中的工具版本。
 
 ## 平台构建
