@@ -3,7 +3,7 @@ import { onBeforeUnmount, ref, watch } from 'vue'
 import { ChevronUp, Image, Images, Maximize, RotateCcw, X } from '@lucide/vue'
 import { cancelScreenshot, loadScreenshot } from './magnet'
 
-const props = defineProps<{ queryId: number; count: number }>()
+const props = defineProps<{ queryId: number; count: number; external: number[] }>()
 type Shot =
   | { status: 'loading'; index: number; id: number }
   | { status: 'ready'; index: number; src: string }
@@ -13,6 +13,9 @@ const view = ref<Shot | null>(null)
 const screen = ref<HTMLElement>()
 const viewer = ref<HTMLDialogElement>()
 const expanded = ref(false)
+const permission = ref<HTMLDialogElement>()
+const allowed = ref(false)
+let pendingIndex = 0
 const cache = new Map<number, string>()
 let sequence = 0
 watch(screen, (el) => el?.scrollIntoView({ block: 'nearest' }), { flush: 'post' })
@@ -34,19 +37,31 @@ function show(index: number, src: string) {
 
 async function select(index: number) {
   if (view.value?.index === index && view.value.status !== 'failed') return
+  const external = props.external.includes(index)
+  if (external && !allowed.value) {
+    pendingIndex = index
+    permission.value?.showModal()
+    return
+  }
   collapse()
   const cached = cache.get(index)
   if (cached) return show(index, cached)
   const id = ++sequence
   view.value = { status: 'loading', index, id }
   try {
-    const src = await loadScreenshot(props.queryId, index, id)
+    const src = await loadScreenshot(props.queryId, index, id, external && allowed.value)
     if (view.value?.status === 'loading' && view.value.id === id) show(index, src)
   } catch (err) {
     if (view.value?.status !== 'loading' || view.value.id !== id) return
     const message = typeof err === 'string' && err ? err : '截图加载失败，请重试。'
     view.value = { status: 'failed', index, message }
   }
+}
+
+function grant() {
+  permission.value?.close()
+  allowed.value = true
+  void select(pendingIndex)
 }
 
 function brokenImage(event: Event) {
@@ -78,7 +93,22 @@ onBeforeUnmount(() => {
         <ChevronUp :size="16" />收起截图
       </button>
     </header>
-    <p class="metric-note">点击编号才从 whatslink.info 加载截图，每张最多 2 MiB。</p>
+    <p class="metric-note">
+      点击编号加载截图，每张最多 2 MiB。{{ external.length
+        ? (allowed ? '本次已允许访问 whatslink.link。' : '访问 whatslink.link 前会先询问。')
+        : '图片来自 whatslink.info。' }}
+    </p>
+    <dialog ref="permission" aria-label="允许加载外站截图" @click.self="permission?.close()">
+      <div class="dialog-content">
+        <h3>允许加载外站截图吗？</h3>
+        <p>这张截图来自 <strong>whatslink.link</strong>。该网站可见你的出口 IP 和图片路径，可能保留访问记录。</p>
+        <p>授权仅对本次查询有效，其他截图仍需点击才加载。</p>
+        <div class="magnet-actions">
+          <button class="magnet-button" @click="permission?.close()">取消</button>
+          <button class="magnet-button accent" @click="grant">允许并加载</button>
+        </div>
+      </div>
+    </dialog>
     <div class="choices" role="group" aria-label="选择截图">
       <button
         v-for="n in count"
@@ -96,7 +126,7 @@ onBeforeUnmount(() => {
           <span class="overlay-tag">截图 {{ view.index + 1 }} / {{ count }}</span>
           <span class="format-tag"><Maximize :size="16" /></span>
         </button>
-        <dialog ref="viewer" aria-label="查看大图" @close="expanded = false">
+        <dialog ref="viewer" class="shot-viewer" aria-label="查看大图" @close="expanded = false">
           <img v-if="expanded" :src="view.src" :alt="'截图 ' + (view.index + 1)" />
           <button class="icon" aria-label="关闭大图" @click="viewer?.close()"><X /></button>
         </dialog>
@@ -186,7 +216,10 @@ img {
   display: flex;
   padding: 8px;
 }
-dialog {
+.magnet-actions {
+  justify-content: flex-end;
+}
+.shot-viewer {
   width: 100vw;
   height: 100dvh;
   max-width: none;

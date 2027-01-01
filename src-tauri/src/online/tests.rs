@@ -51,7 +51,7 @@ fn no_links_or_invented_files_in_an_unverified_summary() {
     assert_eq!(
         serde_json::to_value(summary).unwrap(),
         json!({
-            "name": "示例合集", "count": 1, "size": 5_000_000_001_u64, "fileType": "folder", "screenshotCount": 0
+            "name": "示例合集", "count": 1, "size": 5_000_000_001_u64, "fileType": "folder", "screenshotCount": 0, "externalScreenshots": [], "screenshotIssue": "blocked"
         })
     );
     let partial = decode(br#"{"count":42,"file_type":"new","size":0,"error":null}"#).unwrap();
@@ -340,7 +340,10 @@ async fn image_selection_and_cancellation_are_scoped_to_the_current_query() {
         .unwrap();
     assert!(pending.await.is_err());
     assert!(active.0.lock().unwrap().is_none());
-    assert!(screenshot(first).await.unwrap_err().contains("本地测试"));
+    assert!(screenshot(first, false)
+        .await
+        .unwrap_err()
+        .contains("本地测试"));
 }
 
 async fn image_exchange(headers: &str, data: &[u8]) -> Result<String> {
@@ -410,5 +413,56 @@ async fn screenshot_limit_applies_to_both_declared_and_streamed_sizes() {
         image_exchange(headers, &vec![0; size]).await,
     ] {
         assert!(err.unwrap_err().contains("2 MiB"));
+    }
+}
+
+#[tokio::test]
+async fn image_cdn_is_explicitly_scoped_and_needs_consent() {
+    let result = decode(
+        br#"{"name":"demo","screenshots":[
+        {"screenshot":"https://whatslink.link/image/example"},
+        {"screenshot":"/image/local"},
+        {"screenshot":"https://whatslink.link/image/example"},
+        {"screenshot":"https://whatslink.link/image/file.webp"},
+        {"screenshot":"https://whatslink.link/image/other?url=confidential"},
+        {"screenshot":"https://whatslink.link.invalid/image/other"},
+        {"screenshot":"http://whatslink.link/image/other"},
+        {"screenshot":"https://whatslink.link@other.invalid/image/other"},
+        {"screenshot":"https://whatslink.link/image/%2e%2e"},
+        {"screenshot":"https://whatslink.link/other/path"}
+    ]}"#,
+    )
+    .unwrap();
+    assert_eq!(result.external_screenshots, [0, 2]);
+    assert_eq!(result.screenshot_count, 3);
+    assert_eq!(result.screenshot_issue, None);
+    let json = serde_json::to_string(&result).unwrap();
+    assert!(!json.contains("whatslink.link"));
+    let image = result.urls[0].clone();
+    assert!(screenshot(image.clone(), false)
+        .await
+        .unwrap_err()
+        .contains("先确认"));
+    assert!(screenshot(image, true)
+        .await
+        .unwrap_err()
+        .contains("本地测试"));
+}
+
+#[test]
+fn absent_blocked_and_malformed_screenshots_have_distinct_hints() {
+    for (value, reason) in [
+        (json!([]), "none"),
+        (json!(null), "none"),
+        (json!([{"bad":"field"}]), "invalid"),
+        (
+            json!([{"screenshot":"https://other.invalid/image/abc"}]),
+            "blocked",
+        ),
+    ] {
+        let summary =
+            decode(&serde_json::to_vec(&json!({"name":"ok","screenshots":value})).unwrap())
+                .unwrap();
+        assert_eq!(summary.screenshot_issue, Some(reason));
     }
 }

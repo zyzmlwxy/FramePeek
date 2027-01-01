@@ -55,9 +55,36 @@ function mockNative() {
   localStorage.setItem('fallbackPeers', 'true')
   window.isTauri = true
   window.calls = []
+  const channels = new Map()
+  let nextChannel = 0
   window.__TAURI_INTERNALS__ = {
+    transformCallback(fn) {
+      channels.set(++nextChannel, fn)
+      return nextChannel
+    },
+    unregisterCallback(id) {
+      channels.delete(id)
+    },
     invoke(command, args) {
+      if (command === 'download_update') {
+        const { onProgress, ...params } = args
+        const send = channels.get(onProgress.id)
+        let index = 0
+        window.calls.push({ command, ...params })
+        return new Promise((finish, reject) => {
+          window.download = {
+            finish, reject,
+            progress: (message) => send({ index: index++, message }),
+          }
+        }).finally(() => send({ index, end: true }))
+      }
       window.calls.push({ command, ...args })
+      if (command === 'cancel_update') return Promise.resolve()
+      if (command === 'check_update' || command === 'install_update') {
+        return new Promise((finish, reject) => {
+          window.update = { finish, reject }
+        })
+      }
       if (command === 'lookup_online') {
         return new Promise((finish, reject) => {
           window.lookup = { finish, reject }
@@ -87,11 +114,11 @@ async function submit(page, value = magnet) {
   await button(page, '查询').click()
 }
 
-async function showSummary(page, screenshotCount = 3) {
+async function showSummary(page, screenshotCount = 3, externalScreenshots) {
   await submit(page)
-  await page.evaluate((count) => window.lookup.finish({
-    name: '合成测试视频', size: 1048576, count: 1, fileType: 'video', screenshotCount: count,
-  }), screenshotCount)
+  await page.evaluate((shots) => window.lookup.finish({
+    name: '合成测试视频', size: 1048576, count: 1, fileType: 'video', ...shots,
+  }), { screenshotCount, externalScreenshots })
   await gallery(page).waitFor()
   return (await calls(page)).findLast((call) => call.command === 'lookup_online').id
 }
@@ -113,6 +140,40 @@ async function checkImage(container, name, src) {
   await image.evaluate((el) => el.decode())
   assert.equal(await image.getAttribute('src'), src)
 }
+
+test('外站截图须确认后加载，授权仅对本次查询有效', async (t) => {
+  const page = await openPage(t, phone, mockNative)
+  const saved = await storage(page)
+  const queryId = await showSummary(page, 3, [0, 2])
+  const consent = page.getByRole('dialog', { name: '允许加载外站截图' })
+  await button(page, '截图 1').click()
+  assert.match(await consent.innerText(), /whatslink\.link.*IP 和图片路径/)
+  await button(page, '取消').click()
+  assert.equal((await calls(page)).length, 1)
+
+  await button(page, '截图 1').click()
+  await button(page, '允许并加载').click()
+  const data = await png(page, 'navy')
+  for (const index of [0, 1, 2]) {
+    const name = '截图 ' + (index + 1)
+    if (index !== 0) await button(page, name).click()
+    assert.deepEqual((await calls(page)).at(-1), {
+      command: 'load_screenshot', queryId, index, id: index + 1,
+      ...(index === 1 ? {} : { allowExternal: true }),
+    })
+    await page.evaluate((src) => window.shot.finish(src), data)
+    await checkImage(gallery(page), name, data)
+  }
+  await button(page, '清除结果').click()
+  await showSummary(page, 3, [0, 2])
+  const before = await calls(page)
+  await button(page, '截图 1').click()
+  await consent.waitFor()
+  await page.keyboard.press('Escape')
+  await consent.waitFor({ state: 'hidden' })
+  assert.deepEqual(await calls(page), before)
+  assert.deepEqual(await storage(page), saved)
+})
 
 async function checkNoFileImport(page) {
   assert.equal(await page.locator('input[type=file]').count(), 0)
@@ -142,6 +203,9 @@ for (const [device, viewport] of [['桌面', desktop], ['手机', phone]]) {
     assert.equal(await input(page).count(), 0)
     assert.equal(await button(page, '查询').count(), 0)
     assert.equal(await gallery(page).count(), 0)
+    await button(page, '设置').click()
+    assert.equal(await button(page, '检查更新').count(), 0)
+    await button(page, '完成').click()
     await checkNoFileImport(page)
     await button(page, '50%').click()
     assert.equal(await page.locator('.timecode').innerText(), '00:05:00')
@@ -374,4 +438,129 @@ test('在线查询需主动重试，取消后旧结果不能覆盖新摘要', as
   assert.deepEqual(history, [
     online(first.id), online(second.id), { command: 'cancel_magnet', id: second.id }, online(third.id),
   ])
+})
+
+test('明确区分服务没有截图、地址被拦截和截图格式异常', async (t) => {
+  const page = await openPage(t, phone, mockNative)
+  for (const [screenshotIssue, text] of [
+    ['none', 'Whatslink 未提供这条资源的截图'],
+    ['blocked', '截图地址不在允许范围内，已拦截'],
+    ['invalid', 'Whatslink 返回的截图信息格式异常'],
+  ]) {
+    await submit(page)
+    await page.evaluate((screenshotIssue) => window.lookup.finish({
+      name: '合成测试', size: 42, count: 1, fileType: 'folder', screenshotCount: 0, screenshotIssue,
+    }), screenshotIssue)
+    await panel(page).getByText(text).waitFor()
+    assert.equal(await gallery(page).count(), 0)
+  }
+  assert.deepEqual((await calls(page)).map((c) => c.command), Array(3).fill('lookup_online'))
+})
+
+const available = { status: 'available', platform: 'android', version: '1.2.3', size: 4 * 1024 * 1024 }
+
+test('只手动检查更新，区分未发布、已最新、缺少安装包和网络失败', async (t) => {
+  const page = await openPage(t, phone, mockNative)
+  await input(page).fill(magnet)
+  await button(page, '设置').click()
+  const dialog = page.getByRole('dialog')
+  assert.match(await dialog.innerText(), /当前版本 v\d+\.\d+\.\d+/)
+  assert.match(await dialog.innerText(), /GitHub/)
+  assert.deepEqual(await calls(page), [])
+  for (const [status, text] of [
+    ['unpublished', '暂无正式发布'],
+    ['current', '已是最新版本'],
+    ['missing', '尚未提供适用于本设备的安装包'],
+  ]) {
+    await button(page, '检查更新').click()
+    await page.evaluate((status) => window.update.finish({ status }), status)
+    await dialog.getByText(text).waitFor()
+    assert.equal(await button(page, '下载更新').count(), 0)
+  }
+  await button(page, '检查更新').click()
+  await page.evaluate(() => window.update.reject('无法连接 GitHub'))
+  await dialog.getByRole('alert').filter({ hasText: '无法连接 GitHub' }).waitFor()
+  assert.deepEqual(await calls(page), [1, 2, 3, 4].map((id) => ({ command: 'check_update', id })))
+})
+
+for (const [platform, viewport] of [['android', { width: 320, height: 480 }], ['windows', desktop]]) {
+  test(`${platform} 更新需主动下载并安装，关闭设置后保留进度和校验状态`, async (t) => {
+    const page = await openPage(t, viewport, mockNative)
+    await button(page, '设置').click()
+    const dialog = page.getByRole('dialog')
+    await button(page, '检查更新').click()
+    await page.evaluate((data) => window.update.finish(data), { ...available, platform })
+    await dialog.getByText('新版本 v1.2.3').waitFor()
+    assert.match(await dialog.innerText(), /4 MB/)
+    assert.equal((await calls(page)).length, 1)
+
+    await button(page, '下载更新').click()
+    await page.evaluate(() => window.download.progress(1024 * 1024))
+    const progress = dialog.getByRole('progressbar', { name: '下载进度' })
+    assert.equal(await progress.getAttribute('aria-valuenow'), '25')
+    await button(page, '完成').click()
+    await button(page, '使用说明').click()
+    await button(page, '关闭').click()
+    await button(page, '设置').click()
+    assert.equal(await progress.getAttribute('aria-valuenow'), '25')
+    await page.evaluate(() => window.download.progress(4 * 1024 * 1024))
+    await dialog.getByText('正在校验…').waitFor()
+    const install = button(page, platform === 'android' ? '安装更新' : '安装并重启')
+    assert.equal(await install.count(), 0)
+    await page.evaluate(() => window.download.finish())
+    await install.waitFor()
+    assert.match(await dialog.innerText(), /安装包已校验/)
+    assert.ok(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth && el.clientHeight <= innerHeight))
+    assert.deepEqual(await calls(page), [
+      { command: 'check_update', id: 1 },
+      { command: 'download_update', version: '1.2.3', id: 2 },
+    ])
+
+    if (platform === 'android') {
+      await install.click()
+      await page.evaluate(() => window.update.finish('permission'))
+      await dialog.getByText('允许帧览安装应用').waitFor()
+      await button(page, '完成').click()
+      await button(page, '设置').click()
+      await install.click()
+      await page.evaluate(() => window.update.finish('installer'))
+      await dialog.getByText('请在系统安装界面确认').waitFor()
+    } else {
+      assert.match(await dialog.innerText(), /关闭当前窗口/)
+      await install.click()
+      await page.evaluate(() => window.update.finish('restarting'))
+      await dialog.getByText('正在重启帧览').waitFor()
+    }
+    assert.deepEqual((await calls(page)).at(-1), { command: 'install_update', version: '1.2.3' })
+  })
+}
+
+test('取消更新后不接受迟到结果，校验失败不能安装', async (t) => {
+  const page = await openPage(t, phone, mockNative)
+  await button(page, '设置').click()
+  await button(page, '检查更新').click()
+  await page.evaluate(() => { window.cancelled = window.update })
+  await button(page, '取消检查').click()
+  await button(page, '检查更新').click()
+  await page.evaluate((data) => window.cancelled.finish(data), available)
+  await button(page, '取消检查').waitFor()
+  await page.evaluate((data) => window.update.finish(data), available)
+
+  await button(page, '下载更新').click()
+  await page.evaluate(() => { window.late = window.download })
+  await button(page, '取消下载').click()
+  await button(page, '下载更新').click()
+  await page.evaluate(() => {
+    window.late.progress(4 * 1024 * 1024)
+    window.late.finish()
+  })
+  assert.equal(await page.getByRole('progressbar').getAttribute('aria-valuenow'), '0')
+  await page.evaluate(() => window.download.reject('安装包校验失败'))
+  await page.getByRole('alert').waitFor()
+  assert.equal(await button(page, '安装更新').count(), 0)
+  assert.equal(await button(page, '下载更新').count(), 1)
+  const [check, cancelCheck, , first, cancelFirst, retry] = await calls(page)
+  assert.deepEqual(cancelCheck, { command: 'cancel_update', id: check.id })
+  assert.deepEqual(cancelFirst, { command: 'cancel_update', id: first.id })
+  assert.notEqual(first.id, retry.id)
 })

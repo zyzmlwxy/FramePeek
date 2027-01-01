@@ -16,8 +16,16 @@ fn allowed_url(raw: &str) -> Option<Url> {
     {
         return None;
     }
-    // Accept same-origin absolute URLs and root-relative image paths. An
-    // authority supplied via //, credentials, another port or host is invalid.
+    // The alternate host is allowed only for an individual image path.
+    // Never forward the magnet or any query parameters to this origin.
+    if let Some(key) = raw.strip_prefix("https://whatslink.link/image/") {
+        if key.is_empty() || matches!(key, "." | "..") || key.contains(['/', '?']) {
+            return None;
+        }
+        let url = Url::parse(raw).ok()?;
+        return url.path().starts_with("/image/").then_some(url);
+    }
+    // Keep root-relative paths bound to the primary service.
     let path = raw.strip_prefix("https://whatslink.info").unwrap_or(raw);
     if !path.starts_with('/') || path.starts_with("//") {
         return None;

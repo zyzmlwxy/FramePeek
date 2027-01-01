@@ -16,7 +16,7 @@ source scripts/env.sh
 
 - 新终端只需再次执行 `source scripts/env.sh`。脚本不修改登录配置，Node 和 pnpm 的安装位置在用户目录下。
 - 镜像已有系统包时可加 `--skip-system`。缺少 sudo 和 WebKitGTK 时，可在宿主机用该参数开发前端，在有系统包的 Ubuntu 容器或 Actions 的 Rust 任务中跑原生检查。`pkg-config --modversion webkit2gtk-4.1` 可确认环境。
-- 运行 `pnpm dev` 在浏览器中体验内置示例。桌面联调用 `pnpm tauri dev --features local-fixtures`，需要图形会话。此特性禁用公网摘要和截图请求。用 `pnpm portable` 和 `pnpm test:portable` 在模拟 IPC 下验证截图交互，Rust 回环测试覆盖请求与响应检查，见[测试指南](TESTING.md)。交付构建使用默认特性。
+- 运行 `pnpm dev` 在浏览器中体验内置示例。桌面联调用 `pnpm tauri dev --features local-fixtures`，需要图形会话。此特性禁用公网摘要、截图和 GitHub 更新请求。用 `pnpm portable` 和 `pnpm test:portable` 在模拟 IPC 下验证截图授权与更新交互，见[测试指南](TESTING.md)。交付构建使用默认特性。
 - 保留 `pnpm-lock.yaml` 和 `src-tauri/Cargo.lock`。升级依赖时检查实际锁文件差异，重新验证网页、Windows 和 Android。Rust stable 会滚动更新，Runner 与 SDK 补丁也可能变化，排查时记录日志中的工具版本。
 
 ## 平台构建
@@ -49,8 +49,9 @@ find src-tauri/gen/android/app/build/outputs/apk -name '*-debug.apk' -type f
 - 使用带 `javac` 的 JDK 21。环境脚本依次检查 `JAVA_HOME`、PATH 和发行版安装的 JDK 21。找不到合适的编译器时，脚本下载并校验 Temurin 21，安装到用户目录，使用 `--skip-system` 时也可运行。
 - [Android 脚本](../scripts/setup-android.sh) 复用 `ANDROID_HOME`，默认为 `$HOME/Android/Sdk`。缺少命令行工具时下载并校验 Google 官方 Linux 包。首次运行按提示阅读并接受 SDK 许可，CI 自动处理所需组件的许可。
 - Tauri 2.13.1 的库和应用模板分别使用 API 36 和 37。安装 Platform 36、37.0，Build Tools 36.0.0、37.0.0，platform-tools、NDK r29（29.0.14206865）和 Rust 目标 `aarch64-linux-android`。环境脚本设置 `NDK_HOME`。
-- 首次检出或重新生成工程时运行 `android init`，平时可直接构建。对上面找到的 APK 执行 `bash scripts/verify-apk.sh 文件路径.apk`。不提交 `src-tauri/gen/`、Gradle 缓存、密钥或本机配置。调试签名随 Runner 变化。
-- [验收包构建脚本](../scripts/build-android.sh)临时添加调试清单，移除 Tauri 开发服务器使用的局域网权限和旧版网络状态权限，禁用明文流量。构建结束后恢复开发环境。验收包仅申请 `INTERNET` 系统权限。若存在自定义调试清单，脚本会停止以避免覆盖。
+- 首次检出或重新生成工程时运行 `android init`，之后用 `bash scripts/build-android.sh` 构建。对上面找到的 APK 执行 `bash scripts/verify-apk.sh 文件路径.apk`。不提交 `src-tauri/gen/`、Gradle 缓存、密钥或本机配置。
+- [验收包构建脚本](../scripts/build-android.sh)临时加入调试清单、安装桥接类和 FileProvider 配置，构建结束后清理。已有同名文件时停止，避免覆盖。直接运行 Tauri 构建命令会缺少这些配置。
+- 验收包仅声明 `INTERNET` 和 `REQUEST_INSTALL_PACKAGES` 两项系统权限，禁用明文网络流量。后者用于请求系统安装更新，仍需用户确认。FileProvider 只允许共享应用内部缓存的 `updates/` 子目录。
 - 在 Windows 上交叉构建 Android 时，如 NDK 链接报 `cannot find version script` 并出现乱码，改用纯英文的仓库和编译缓存路径，或为该 PowerShell 会话指定英文路径的 `CARGO_TARGET_DIR`。
 
 ## 自动化交付
@@ -58,3 +59,16 @@ find src-tauri/gen/android/app/build/outputs/apk -name '*-debug.apk' -type f
 [FramePeek CI](../.github/workflows/ci.yml) 在向 `main` 提交 PR、更新 PR 和推送到 `main` 时运行。同一 PR 的新提交会取消旧运行。工作流进入默认分支后，可从 [Actions](https://github.com/zyzmlwxy/FramePeek/actions) 选择 **FramePeek CI → Run workflow** 和待验证分支。
 
 四个任务并行运行。前端任务检查版本一致性、类型、单测、两种网页构建与离线交互。Linux 检查 Rust 格式、Clippy 和回环 HTTP 测试。Windows 额外运行平台单测并检查 x64 PE，Android 自动初始化工程并校验 APK。只读仓库内容，缓存 pnpm、Cargo 和 Gradle 依赖。每个构建任务只上传该平台的单个文件，下载方式见 [README](../README.md#获取试用版)。验证通过后按 PR 流程审查合并，正式发布需单独确认。
+
+## 更新包要求
+
+CI 只上传 Actions Artifacts，不创建 Release。客户端只读取本仓库公开的最新正式 Release。若获得发布授权，使用稳定版标签 `vX.Y.Z`，与前端、Cargo、Tauri 和附件中的版本一致。附件直接上传单个文件，大小为 1 字节到 128 MiB。
+
+| 平台 | 固定附件名 |
+| --- | --- |
+| Windows x64 | `FramePeek-vX.Y.Z-windows-x64.exe` |
+| Android ARM64 | 优先 `FramePeek-vX.Y.Z-android-arm64.apk`，该文件名不存在时才查找 `FramePeek-vX.Y.Z-android-arm64-debug.apk` |
+
+GitHub API 必须返回上传完成的附件、匹配的下载地址、准确字节数和形如 `sha256:…` 的 `digest`。摘要可检查下载完整性，不能独立验证发布者身份。Windows 更新依赖 GitHub 仓库及发布权限安全。
+
+Android 覆盖更新要求同包名、签名一致且版本号递增。Actions 每次使用临时调试签名，跨次构建的 APK 无法相互覆盖。正式分发前需确定长期签名方案，并为正式构建加入与调试包等效的安装桥接和权限配置。密钥不得入库。

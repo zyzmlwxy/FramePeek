@@ -4,9 +4,21 @@ apk=${1:?用法：scripts/verify-apk.sh 文件.apk}
 tools="${ANDROID_HOME:?未配置 Android SDK}/build-tools/37.0.0"
 "$tools/apksigner" verify --verbose --print-certs "$apk"
 permissions=$("$tools/aapt2" dump permissions "$apk")
-system_permissions=$(grep -F "uses-permission: name='android.permission." <<< "$permissions" || true)
-[[ "$system_permissions" == "uses-permission: name='android.permission.INTERNET'" ]] || {
-  echo "预期 Android 系统权限仅含 INTERNET" >&2
+system_permissions=$(grep -F "uses-permission: name='android.permission." <<< "$permissions" | LC_ALL=C sort)
+expected_permissions=$(printf "uses-permission: name='android.permission.%s'\n" INTERNET REQUEST_INSTALL_PACKAGES)
+[[ "$system_permissions" == "$expected_permissions" ]] || {
+  echo "预期 Android 系统权限仅含 INTERNET 和 REQUEST_INSTALL_PACKAGES" >&2
+  exit 1
+}
+paths=$("$tools/aapt2" dump xmltree --file res/xml/file_paths.xml "$apk")
+[[ $(grep -c 'E: .*path ' <<< "$paths") == 1 ]] &&
+  grep -Fq 'E: cache-path ' <<< "$paths" &&
+  grep -Fq 'A: path="updates/"' <<< "$paths" || {
+  echo "FileProvider 必须仅开放内部缓存的 updates/ 子目录" >&2
+  exit 1
+}
+unzip -p "$apk" 'classes*.dex' | LC_ALL=C grep -aF 'Lio/github/zyzmlwxy/framepeek/UpdateInstaller;' > /dev/null || {
+  echo "安装包缺少 Android 更新桥接类" >&2
   exit 1
 }
 manifest=$("$tools/aapt2" dump xmltree --file AndroidManifest.xml "$apk")

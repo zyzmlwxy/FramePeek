@@ -30,6 +30,8 @@ import { bytes, magnetHash, kind, rows, sample, type Entry } from './media'
 import { cancelMagnet, lookupOnline, native, type OnlineLookup } from './magnet'
 import OnlinePanel from './OnlinePanel.vue'
 import PreviewPane from './PreviewPane.vue'
+import UpdatePanel from './UpdatePanel.vue'
+import { version } from '../package.json'
 import logo from '../brand.svg'
 import notices from '../THIRD_PARTY_NOTICES.txt?raw'
 
@@ -344,7 +346,7 @@ function retryLookup() {
       <footer>
         <ShieldCheck :size="15" />{{ lookup ? '在线查询' : '内置示例' }}<span class="dot"></span>
         {{ lookup ? '不下载原文件' : '离线演示' }}
-        <span class="push version">FramePeek 0.2.8</span>
+        <span class="push version">FramePeek {{ version }}</span>
       </footer>
       <dialog ref="menu" aria-label="选项" @click.self="menu?.close()">
         <div class="dialog-inner">
@@ -352,7 +354,8 @@ function retryLookup() {
             <h2>{{ modal === 'settings' ? '设置' : '使用说明' }}</h2>
             <button class="icon push" aria-label="关闭" @click="menu?.close()"><X /></button>
           </header>
-          <div v-if="modal === 'settings'" class="dialog-content">
+          <div v-show="modal === 'settings'" class="dialog-content">
+            <UpdatePanel v-if="native" />
             <h3>模拟取帧范围</h3>
             <p>选择目标时间前后的片段长度。当前仅计算范围，不会下载视频。</p>
             <button
@@ -366,19 +369,21 @@ function retryLookup() {
             </button>
             <button class="primary" @click="menu?.close()">完成</button>
           </div>
-          <div v-else class="dialog-content help">
+          <div v-if="modal === 'help'" class="dialog-content help">
             <template v-if="native">
               <h3>查询资源摘要</h3>
               <p>粘贴 v1 或混合磁力链接，点击「查询」。whatslink.info 可提供名称、总大小、文件数和类型。结果未经校验，不含完整目录。</p>
               <h3>查看在线截图</h3>
               <p>如果服务提供截图，点击编号即可查看，再点图片放大。最多列出 12 张，每张限 2 MiB。只能查看现有截图，无法指定视频时间取帧。</p>
               <h3>隐私</h3>
-              <p>查询和重试仅通过 HTTPS 发送资源标识，选择截图后才向 whatslink.info 请求该图片。服务可见你的 IP，可能保留请求记录。取消只能停止等待。清除结果时会丢弃内存中的截图。应用不保存查询历史。</p>
+              <p>查询和重试仅通过 HTTPS 发送资源标识。截图按需从 whatslink.info 加载，来自 whatslink.link 的图片须另行确认。服务可见你的 IP，可能保留请求记录。取消只能停止等待。清除结果会丢弃内存中的截图和本次授权。应用不保存查询历史。</p>
+              <h3>应用更新</h3>
+              <p>在「设置」中点击「检查更新」，查看 GitHub 上已发布的版本。下载完成并通过校验后，再选择是否安装。</p>
             </template>
             <h3>体验示例</h3>
             <p v-if="!native">离线版仅提供内置示例。请使用 Windows 或 Android 客户端查询资源摘要。</p>
             <p>选择示例视频，点击或拖动时间轴查看插画。选择示例照片可直接查看图片。所有示例均在本机生成。</p>
-            <p>应用只在本机保存主题和模拟取帧范围。</p>
+            <p>应用会记住主题和模拟取帧范围。</p>
             <details>
               <summary>第三方组件许可</summary>
               <pre>{{ notices }}</pre>

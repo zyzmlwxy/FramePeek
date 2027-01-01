@@ -33,6 +33,8 @@ pub(crate) struct Summary {
     count: Option<u64>,
     file_type: String,
     screenshot_count: usize,
+    external_screenshots: Vec<usize>,
+    screenshot_issue: Option<&'static str>,
     #[serde(skip)]
     pub(crate) urls: Vec<Url>,
 }
@@ -62,6 +64,29 @@ fn decode(bytes: &[u8]) -> Result<Summary> {
     let size = reply.size.filter(|&n| n > 0);
     let count = reply.count.filter(|&n| n > 0);
     let urls = screenshots::urls(&reply.screenshots);
+    let external_screenshots = urls
+        .iter()
+        .enumerate()
+        .filter_map(|(i, url)| is_external(url).then_some(i))
+        .collect();
+    let screenshot_issue = if !urls.is_empty() {
+        None
+    } else {
+        Some(match &reply.screenshots {
+            serde_json::Value::Null => "none",
+            serde_json::Value::Array(items) if items.is_empty() => "none",
+            serde_json::Value::Array(items)
+                if items.iter().any(|item| {
+                    item.get("screenshot")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.is_empty())
+                }) =>
+            {
+                "blocked"
+            }
+            _ => "invalid",
+        })
+    };
     if name.is_empty() && size.is_none() && count.is_none() && urls.is_empty() {
         return Err(EMPTY);
     }
@@ -80,6 +105,8 @@ fn decode(bytes: &[u8]) -> Result<Summary> {
         count,
         file_type,
         screenshot_count: urls.len(),
+        external_screenshots,
+        screenshot_issue,
         urls,
     })
 }
@@ -186,7 +213,14 @@ async fn bounded_body(
     Ok(body)
 }
 
-pub(crate) async fn screenshot(url: Url) -> Result<String> {
+fn is_external(url: &Url) -> bool {
+    url.host_str() != Some("whatslink.info")
+}
+
+pub(crate) async fn screenshot(url: Url, allow_external: bool) -> Result<String> {
+    if is_external(&url) && (!allow_external || url.host_str() != Some("whatslink.link")) {
+        return Err("请先确认是否允许访问截图来源。");
+    }
     if cfg!(any(test, feature = "local-fixtures")) {
         return Err("本地测试模式不访问在线截图。");
     }

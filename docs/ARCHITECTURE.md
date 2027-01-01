@@ -1,6 +1,6 @@
 # FramePeek 技术架构
 
-Windows 10/11 x64 和 Android ARM64 共用 Vue 3 界面与 Rust 后端。Tauri 2 加载应用自带的前端资源，通过 IPC 发起或取消在线查询。真实资源信息全部由 whatslink.info 提供，应用不嵌入第三方网页，也不实现 BT 网络协议和种子文件解析。
+Windows 10/11 x64 和 Android ARM64 共用 Vue 3 界面与 Rust 后端。Tauri 2 加载应用自带的前端资源，通过 IPC 分别管理在线查询和应用更新。应用不嵌入第三方网页，也不实现 BT 网络协议和种子文件解析。
 
 ## 在线查询
 
@@ -20,8 +20,8 @@ Windows 10/11 x64 和 Android ARM64 共用 Vue 3 界面与 Rust 后端。Tauri 2
 
 ### 按需截图
 
-1. `src-tauri/src/online/screenshots.rs` 从 `screenshots[].screenshot` 读取地址，只接受 `https://whatslink.info` 的 `/image` 或 `/image/…` 路径。支持根相对地址，保留查询参数。按返回顺序去重，保留前 12 个有效地址。摘要只向前端返回截图数量 `screenshotCount`。
-2. `src/OnlineScreenshots.vue` 按序号展示选项。点击后调用 `load_screenshot(queryId, index, id)`。Rust 根据当前查询 ID 和从零开始的索引查找地址。截图请求有独立 ID，切换或取消时使用 `cancel_screenshot(queryId, id)`。
+1. `src-tauri/src/online/screenshots.rs` 从 `screenshots[].screenshot` 读取地址，按顺序去重后保留前 12 个有效地址。同站仅接受 whatslink.info 的 HTTPS 路径 `/image` 或 `/image/…`，支持根相对地址和查询参数。外站仅接受 whatslink.link 的 HTTPS 路径 `/image/单个标识`，不带查询参数或片段。
+2. Rust 向前端返回数量 `screenshotCount`、外站索引 `externalScreenshots` 和无图原因 `screenshotIssue`，不传地址。`src/OnlineScreenshots.vue` 首次选中外站图片时提示域名和访问风险。用户同意后，本次查询的外站请求才带 `allowExternal: true`。Rust 根据 `load_screenshot` 的查询 ID 和从零开始的索引查找地址，缺少授权时拒绝访问外站。切换或取消时按独立请求 ID 调用 `cancel_screenshot`。
 3. Rust 检查响应类型、文件头和图片尺寸。仅支持静态 JPEG、PNG、WebP，每张限 2 MiB，宽高各不超过 4096 像素，总像素不超过 8,388,608。通过 IPC 返回内联图片数据，WebView 不直接访问远程图片。
 4. 组件缓存当前查询最近查看的 3 张图。收起或放大不会重复下载。加载失败时保留摘要，用户可以重试。服务的 `time` 字段单位未明确，界面不换算时间。
 
@@ -29,7 +29,20 @@ Windows 10/11 x64 和 Android ARM64 共用 Vue 3 界面与 Rust 后端。Tauri 2
 
 每次主动查询或重试使用新的请求 ID。Rust 端的 `Active` 只保留当前查询及其截图地址，最多同时加载一张图。新查询替换旧查询，`cancel_magnet(id)` 释放匹配查询的地址并取消未完成请求。前端忽略过期结果。取消只会停止等待，无法撤回服务端已经收到的查询。
 
-提交时清空输入框。失败或取消后，重试只保留资源标识。清除结果、切换到示例或开始新查询时，前端丢弃旧摘要和截图缓存。应用不写入查询历史。客户端只在 `localStorage` 保存主题和示例取帧范围。旧版的解析方式和直连设置不再影响请求。
+提交时清空输入框。失败或取消后，重试只保留资源标识。清除结果、切换到示例或开始新查询时，前端丢弃旧摘要、截图缓存和外站授权。应用不写入查询历史。客户端只在 `localStorage` 保存主题和示例取帧范围。旧版的解析方式和直连设置不再影响请求。
+
+## 应用更新
+
+`src/UpdatePanel.vue` 在设置中提供检查、下载、安装三个独立操作。`src-tauri/src/updates.rs` 串行处理操作并持有选中的发布包。前端不能指定下载地址、摘要值、文件名或安装路径，更新请求不携带资源查询信息。
+
+1. `check_update` 由 `updates/release.rs` 访问固定的 [GitHub 最新正式 Release 接口](https://api.github.com/repos/zyzmlwxy/FramePeek/releases/latest)，限时 15 秒，响应上限 512 KiB。仅接受高于当前版本的稳定标签和[匹配平台的附件](DEVELOPMENT.md#更新包要求)。无正式发布、已是最新和缺少附件分别提示。
+2. `download_update` 从项目的 HTTPS Release 地址下载，最多允许一次跳转至代码列明的 GitHub 附件域名。通过 IPC 通道报告进度。检查或下载时可按请求 ID 调用 `cancel_update`。下载写入应用缓存下的 `updates/download-<进程号>.part`，上限 128 MiB。取消或失败时尝试删除临时文件。字节数和 SHA-256 均与 GitHub API 一致后才改名。
+3. `install_update` 只接受本次已通过校验的版本，重新检查文件类型、大小和摘要后进入平台安装流程。
+
+| 平台 | 安装流程 |
+| --- | --- |
+| Windows x64 | `updates/windows.rs` 在当前程序目录创建独立备份目录，复制并检查新版的 PE32+、x64 可执行标志和 SHA-256。将旧版移为 `previous.exe`，按原路径替换、复验并启动新版，再退出旧进程。替换或创建进程失败时尝试回滚。成功启动后保留备份，不监测后续崩溃 |
+| Android ARM64 | `updates/android.rs` 经 JNI 调用 `src-tauri/android/UpdateInstaller.kt`。核对包名、与发布版本一致的 `versionName`、递增的 `versionCode` 和与已安装应用完全相同的签名证书集合。必要时引导用户授权安装来源。通过 FileProvider 临时授予安装器读取该 APK 的权限，由系统确认安装 |
 
 ## 示例与离线页面
 

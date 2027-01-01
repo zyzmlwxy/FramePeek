@@ -24,6 +24,15 @@ const types = new Map([
   ['document', '文档'],
 ])
 const summary = computed(() => props.state.status === 'summary' ? props.state.summary : null)
+const screenshotNotice = computed(() => {
+  if (summary.value?.screenshotCount) return ''
+  switch (summary.value?.screenshotIssue) {
+    case 'none': return 'Whatslink 未提供这条资源的截图。'
+    case 'blocked': return '截图地址不在允许范围内，已拦截。'
+    case 'invalid': return 'Whatslink 返回的截图信息格式异常。'
+    default: return '暂无可用截图。'
+  }
+})
 </script>
 
 <template>
@@ -61,13 +70,14 @@ const summary = computed(() => props.state.status === 'summary' ? props.state.su
           </div>
         </dl>
         <p class="metric-note">
-          <Info :size="14" />摘要未经校验，不含完整文件目录。{{ summary.screenshotCount ? '' : '暂无可用截图。' }}
+          <Info :size="14" />摘要未经校验，不含完整文件目录。{{ screenshotNotice }}
         </p>
         <OnlineScreenshots
           v-if="state.status === 'summary' && summary.screenshotCount"
           :key="state.id"
           :query-id="state.id"
           :count="summary.screenshotCount"
+          :external="summary.externalScreenshots"
         />
       </template>
       <p v-else-if="state.status === 'failed'" class="magnet-result failed" role="alert">

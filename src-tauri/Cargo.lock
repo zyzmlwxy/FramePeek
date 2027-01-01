@@ -758,16 +758,20 @@ dependencies = [
 
 [[package]]
 name = "framepeek"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "data-encoding",
  "imagesize",
+ "jni",
  "reqwest 0.12.28",
+ "semver",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -1,4 +1,5 @@
 mod online;
+mod updates;
 
 use reqwest::Url;
 use std::sync::Mutex;
@@ -90,12 +91,18 @@ impl Active {
         }
     }
 
-    async fn image(&self, query_id: u32, index: usize, id: u32) -> online::Result<String> {
+    async fn image(
+        &self,
+        query_id: u32,
+        index: usize,
+        id: u32,
+        allow_external: bool,
+    ) -> online::Result<String> {
         let (url, cancelled) = self.begin_image(query_id, index, id)?;
         let result = tokio::select! {
             biased;
             _ = cancelled => Err("已取消加载截图"),
-            result = online::screenshot(url) => result,
+            result = online::screenshot(url, allow_external) => result,
         };
         self.stop_image(query_id, id);
         result
@@ -121,9 +128,12 @@ async fn load_screenshot(
     query_id: u32,
     index: usize,
     id: u32,
+    allow_external: Option<bool>,
     active: tauri::State<'_, Active>,
 ) -> online::Result<String> {
-    active.image(query_id, index, id).await
+    active
+        .image(query_id, index, id, allow_external.unwrap_or(false))
+        .await
 }
 
 #[tauri::command]
@@ -135,11 +145,16 @@ fn cancel_screenshot(query_id: u32, id: u32, active: tauri::State<'_, Active>) {
 pub fn run() {
     tauri::Builder::default()
         .manage(Active::default())
+        .manage(updates::Updater::default())
         .invoke_handler(tauri::generate_handler![
             lookup_online,
             cancel_magnet,
             load_screenshot,
-            cancel_screenshot
+            cancel_screenshot,
+            updates::check_update,
+            updates::download_update,
+            updates::cancel_update,
+            updates::install_update
         ])
         .run(tauri::generate_context!())
         .expect("failed to run FramePeek");
